@@ -11,7 +11,7 @@
 
 constexpr uint8_t kButtonPin = 3;
 constexpr uint8_t kLedPin = 4;
-constexpr uint32_t kDebounceMs = 25;
+constexpr uint32_t kDebounceMs = 12;
 
 // Keep the channel and packet format identical in both sketches.
 constexpr uint8_t kChannel = 1;
