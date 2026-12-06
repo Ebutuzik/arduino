@@ -6,6 +6,7 @@
 #include <WiFi.h>
 #include <Wire.h>
 #include <esp_now.h>
+#include <esp_random.h>
 #include <esp_wifi.h>
 #include <freertos/FreeRTOS.h>
 #include <freertos/queue.h>
@@ -178,11 +179,13 @@ bool writeMpu(uint8_t address, uint8_t reg, uint8_t value) {
 }
 
 bool configureMpu(uint8_t address, uint8_t id) {
-  if (id != 0x68 && id != 0x70) {
+  // Some MPU-6050-compatible modules report WHO_AM_I as 0x74.
+  const bool mpu6050Compatible = id == 0x68 || id == 0x74;
+  if (!mpu6050Compatible && id != 0x70) {
     return false;
   }
   // Both parts share the accelerometer registers, with separate filter registers.
-  const uint8_t filterRegister = id == 0x68 ? 0x1A : 0x1D;
+  const uint8_t filterRegister = mpu6050Compatible ? 0x1A : 0x1D;
   return writeMpu(address, 0x6B, 0x01) && writeMpu(address, 0x6C, 0x00) &&
          writeMpu(address, 0x1C, 0x00) && writeMpu(address, filterRegister, 0x03);
 }
@@ -287,22 +290,25 @@ void clearScreen() {
   pendingDrops = 0;
 }
 
-void spawnBall() {
+void spawnBall(float sidewaysTilt) {
   if (pendingDrops == 0) {
     return;
   }
-  // Scan out from the top center.
-  for (int i = 0; i < kWidth; ++i) {
-    const int offset = (i + 1) / 2;
-    const int x = kWidth / 2 + (i % 2 == 0 ? offset : -offset);
+  int freeColumns[kWidth];
+  int freeCount = 0;
+  for (int x = 0; x < kWidth; ++x) {
     if (isEmpty(x, 0)) {
-      // Roll in from the top even when the screen lies level and gravity is out of plane.
-      balls[ballCount] = {x, 0, 0, 0, 0, kLaunchSpeed};
-      occupied[cellIndex(x, 0)] = ballCount;
-      ++ballCount;
-      --pendingDrops;
-      return;
+      freeColumns[freeCount++] = x;
     }
+  }
+  if (freeCount > 0) {
+    const int x = freeColumns[esp_random() % freeCount];
+    // Aim into the tilt while keeping an inward push for a level screen.
+    balls[ballCount] = {x, 0, 0, 0, sidewaysTilt * kLaunchSpeed, kLaunchSpeed};
+    occupied[cellIndex(x, 0)] = ballCount;
+    ++ballCount;
+    --pendingDrops;
+    return;
   }
   // Push a jammed column toward the first free cell, one cell per frame.
   // Every cell above this gap is occupied, so the gap works back to the top.
@@ -375,9 +381,7 @@ float accelerate(float speed, float acceleration) {
   return fmaxf(-kMaxSpeed, fminf(kMaxSpeed, nextSpeed));
 }
 
-void stepPhysics() {
-  const float across = sensorAddress == 0 ? 0 : tilt(rightAxis) * kAcceleration;
-  const float down = sensorAddress == 0 ? kAcceleration : tilt(downAxis) * kAcceleration;
+void stepPhysics(float across, float down) {
   for (int i = 0; i < ballCount; ++i) {
     const int index = reverseOrder ? ballCount - 1 - i : i;
     Ball& ball = balls[index];
@@ -575,8 +579,10 @@ void loop() {
       lastFrameAt = now;
     }
     updateSensor(now);
-    stepPhysics();
-    spawnBall();
+    const float sidewaysTilt = sensorAddress == 0 ? 0 : tilt(rightAxis);
+    const float downwardTilt = sensorAddress == 0 ? 1 : tilt(downAxis);
+    stepPhysics(sidewaysTilt * kAcceleration, downwardTilt * kAcceleration);
+    spawnBall(sidewaysTilt);
     render();
   }
   delay(1);
