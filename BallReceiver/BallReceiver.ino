@@ -64,12 +64,13 @@ Preferences settings;
 bool settingsReady = false;
 
 uint8_t sensorAddress = 0;
+uint8_t sensorProbeAddress = 0;
+uint8_t sensorId = 0;
 bool sensorWarningPrinted = false;
 uint8_t sensorReadErrors = 0;
 uint32_t nextSensorAttempt = 0;
-float gravityX = 0;
-float gravityY = 0;
-// Axis numbers +/-1 and +/-2 mean sensor X and Y, including direction.
+float gravity[3] = {};
+// Signed axis numbers 1, 2 and 3 select sensor X, Y and Z.
 int8_t rightAxis = -1;
 int8_t downAxis = 2;
 int8_t calibrationRight = 0;
@@ -77,8 +78,9 @@ int8_t calibrationRight = 0;
 constexpr uint32_t kFrameMs = 20;
 constexpr float kTimeStep = kFrameMs / 1000.0f;
 constexpr float kAcceleration = 36.0f;
+constexpr float kLaunchSpeed = 11.5f;
 constexpr float kMaxSpeed = 14.0f;
-constexpr float kDrag = 0.965f;
+constexpr float kRollingDrag = 0.992f;
 constexpr float kBounce = 0.2f;
 static_assert(kMaxSpeed * kTimeStep < 0.5f, "Physics step may skip a cell");
 
@@ -175,16 +177,26 @@ bool writeMpu(uint8_t address, uint8_t reg, uint8_t value) {
   return Wire.endTransmission() == 0;
 }
 
-bool readGravity(uint8_t address, float& x, float& y) {
-  uint8_t data[4];
+bool configureMpu(uint8_t address, uint8_t id) {
+  if (id != 0x68 && id != 0x70) {
+    return false;
+  }
+  // Both parts share the accelerometer registers, with separate filter registers.
+  const uint8_t filterRegister = id == 0x68 ? 0x1A : 0x1D;
+  return writeMpu(address, 0x6B, 0x01) && writeMpu(address, 0x6C, 0x00) &&
+         writeMpu(address, 0x1C, 0x00) && writeMpu(address, filterRegister, 0x03);
+}
+
+bool readGravity(uint8_t address, float (&sample)[3]) {
+  uint8_t data[6];
   if (!readMpu(address, 0x3B, data, sizeof(data))) {
     return false;
   }
-  const int16_t rawX = static_cast<int16_t>((uint16_t(data[0]) << 8) | data[1]);
-  const int16_t rawY = static_cast<int16_t>((uint16_t(data[2]) << 8) | data[3]);
-  // A stationary accelerometer measures proper acceleration, opposite gravity.
-  x = -rawX / 16384.0f;
-  y = -rawY / 16384.0f;
+  // In screen coordinates the apparent gravity is opposite the accelerometer reading.
+  for (int i = 0; i < 3; ++i) {
+    const int16_t raw = static_cast<int16_t>((uint16_t(data[2 * i]) << 8) | data[2 * i + 1]);
+    sample[i] = -raw / 16384.0f;
+  }
   return true;
 }
 
@@ -194,39 +206,44 @@ void updateSensor(uint32_t now) {
       return;
     }
     nextSensorAttempt = now + 1000;
+    sensorProbeAddress = 0;
     for (const uint8_t address : kMpuAddresses) {
       uint8_t who;
-      // WHO_AM_I is 0x68 at either address. Wake the sensor, enable its filter and select +/-2 g.
-      if (readMpu(address, 0x75, &who, 1) && who == 0x68 &&
-          writeMpu(address, 0x6B, 0x01) && writeMpu(address, 0x1A, 0x03) &&
-          writeMpu(address, 0x1C, 0x00) && readGravity(address, gravityX, gravityY)) {
+      if (!readMpu(address, 0x75, &who, 1)) {
+        continue;
+      }
+      sensorProbeAddress = address;
+      sensorId = who;
+      if (configureMpu(address, who) && readGravity(address, gravity)) {
         sensorAddress = address;
         sensorReadErrors = 0;
         sensorWarningPrinted = false;
-        Serial.printf("MPU6050 ready at 0x%02X.\n", unsigned(address));
+        Serial.printf("Accelerometer ready at 0x%02X (WHO_AM_I 0x%02X).\n",
+                      unsigned(address), unsigned(sensorId));
         return;
       }
     }
     if (!sensorWarningPrinted) {
-      Serial.println("MPU6050 unavailable. Check SDA GPIO4, SCL GPIO5 and power. Motion paused.");
+      Serial.println("Accelerometer unavailable. Using downward gravity. Send ? for details.");
       sensorWarningPrinted = true;
     }
     return;
   }
 
-  float x, y;
-  if (!readGravity(sensorAddress, x, y)) {
+  float sample[3];
+  if (!readGravity(sensorAddress, sample)) {
     if (++sensorReadErrors == 3) {
       sensorAddress = 0;
       nextSensorAttempt = now;
-      Serial.println("MPU6050 connection lost. Motion paused.");
+      Serial.println("Accelerometer connection lost. Using downward gravity. Send ? for details.");
       sensorWarningPrinted = true;
     }
     return;
   }
   sensorReadErrors = 0;
-  gravityX += (x - gravityX) * 0.23f;
-  gravityY += (y - gravityY) * 0.23f;
+  for (int i = 0; i < 3; ++i) {
+    gravity[i] += (sample[i] - gravity[i]) * 0.23f;
+  }
 }
 
 int axisNumber(int8_t axis) {
@@ -235,7 +252,7 @@ int axisNumber(int8_t axis) {
 
 float tilt(int8_t axis) {
   constexpr float kDeadZone = 0.06f;
-  const float component = axisNumber(axis) == 1 ? gravityX : gravityY;
+  const float component = gravity[axisNumber(axis) - 1];
   const float value = axis < 0 ? -component : component;
   const float magnitude = fminf(1.0f, fabsf(value));
   return magnitude <= kDeadZone ? 0 :
@@ -254,6 +271,14 @@ bool isEmpty(int x, int y) {
   return inside(x, y) && occupied[cellIndex(x, y)] < 0;
 }
 
+void moveBall(int ballIndex, int x, int y) {
+  Ball& ball = balls[ballIndex];
+  occupied[cellIndex(ball.x, ball.y)] = -1;
+  ball.x = x;
+  ball.y = y;
+  occupied[cellIndex(x, y)] = ballIndex;
+}
+
 void clearScreen() {
   for (int16_t& cell : occupied) {
     cell = -1;
@@ -266,15 +291,28 @@ void spawnBall() {
   if (pendingDrops == 0) {
     return;
   }
-  // Scan out from the top center. A blocked top row leaves the drop queued.
+  // Scan out from the top center.
   for (int i = 0; i < kWidth; ++i) {
     const int offset = (i + 1) / 2;
     const int x = kWidth / 2 + (i % 2 == 0 ? offset : -offset);
     if (isEmpty(x, 0)) {
-      balls[ballCount] = {x, 0, 0, 0, 0, 0};
+      // Roll in from the top even when the screen lies level and gravity is out of plane.
+      balls[ballCount] = {x, 0, 0, 0, 0, kLaunchSpeed};
       occupied[cellIndex(x, 0)] = ballCount;
       ++ballCount;
       --pendingDrops;
+      return;
+    }
+  }
+  // Push a jammed column toward the first free cell, one cell per frame.
+  // Every cell above this gap is occupied, so the gap works back to the top.
+  for (int cell = kWidth; cell < kPixelCount; ++cell) {
+    if (occupied[cell] < 0) {
+      const int ballIndex = occupied[cell - kWidth];
+      Ball& ball = balls[ballIndex];
+      moveBall(ballIndex, ball.x, ball.y + 1);
+      ball.offsetY = 0;
+      ball.speedY = 0;
       return;
     }
   }
@@ -294,10 +332,7 @@ void advanceAxis(int ballIndex, bool horizontal) {
   const int nextX = ball.x + (horizontal ? direction : 0);
   const int nextY = ball.y + (horizontal ? 0 : direction);
   if (isEmpty(nextX, nextY)) {
-    occupied[cellIndex(ball.x, ball.y)] = -1;
-    ball.x = nextX;
-    ball.y = nextY;
-    occupied[cellIndex(ball.x, ball.y)] = ballIndex;
+    moveBall(ballIndex, nextX, nextY);
     offset = nextOffset - direction;
     return;
   }
@@ -311,20 +346,24 @@ void advanceAxis(int ballIndex, bool horizontal) {
   Ball& other = balls[occupied[cellIndex(nextX, nextY)]];
   float& otherSpeed = horizontal ? other.speedX : other.speedY;
   const float relative = speed - otherSpeed;
-  if (relative * direction > 0) {
-    // Equal masses, with a damped rebound along the collision axis.
-    const float impulse = relative * (1.0f + kBounce) * 0.5f;
-    speed -= impulse;
-    otherSpeed += impulse;
+  if (relative * direction <= 0) {
+    return;
   }
-  if (!horizontal && fabsf(relative) > 1.4f) {
-    // A ball can roll off the side of another ball if both cells are open.
-    const int preferred = fabsf(ball.speedX) > 0.25f ?
-        (ball.speedX > 0 ? 1 : -1) : (ballIndex % 2 == 0 ? 1 : -1);
+  // Equal masses, with a damped rebound along the collision axis.
+  const float impulse = relative * (1.0f + kBounce) * 0.5f;
+  speed -= impulse;
+  otherSpeed += impulse;
+  if (fabsf(relative) > 1.4f) {
+    // Let balls roll around each other along either screen axis.
+    float& sideSpeed = horizontal ? ball.speedY : ball.speedX;
+    const int preferred = fabsf(sideSpeed) > 0.25f ?
+        (sideSpeed > 0 ? 1 : -1) : (ballIndex % 2 == 0 ? 1 : -1);
     const int sides[] = {preferred, -preferred};
     for (const int side : sides) {
-      if (isEmpty(ball.x + side, ball.y) && isEmpty(ball.x + side, nextY)) {
-        ball.speedX = side * fmaxf(fabsf(ball.speedX), 3.5f);
+      const int sideX = horizontal ? 0 : side;
+      const int sideY = horizontal ? side : 0;
+      if (isEmpty(ball.x + sideX, ball.y + sideY) && isEmpty(nextX + sideX, nextY + sideY)) {
+        sideSpeed = side * fmaxf(fabsf(sideSpeed), 3.5f);
         break;
       }
     }
@@ -332,16 +371,13 @@ void advanceAxis(int ballIndex, bool horizontal) {
 }
 
 float accelerate(float speed, float acceleration) {
-  const float nextSpeed = (speed + acceleration * kTimeStep) * kDrag;
+  const float nextSpeed = (speed + acceleration * kTimeStep) * kRollingDrag;
   return fmaxf(-kMaxSpeed, fminf(kMaxSpeed, nextSpeed));
 }
 
 void stepPhysics() {
-  if (sensorAddress == 0) {
-    return;
-  }
-  const float across = tilt(rightAxis) * kAcceleration;
-  const float down = tilt(downAxis) * kAcceleration;
+  const float across = sensorAddress == 0 ? 0 : tilt(rightAxis) * kAcceleration;
+  const float down = sensorAddress == 0 ? kAcceleration : tilt(downAxis) * kAcceleration;
   for (int i = 0; i < ballCount; ++i) {
     const int index = reverseOrder ? ballCount - 1 - i : i;
     Ball& ball = balls[index];
@@ -400,6 +436,23 @@ void printControls() {
   Serial.println("Test: green top left, blue top right, red bottom left.");
 }
 
+void printSensorStatus() {
+  if (sensorAddress == 0) {
+    Serial.println("Using downward gravity until the accelerometer is ready.");
+    if (sensorProbeAddress != 0) {
+      Serial.printf("Last I2C reply at 0x%02X (WHO_AM_I 0x%02X), no usable samples.\n",
+                    unsigned(sensorProbeAddress), unsigned(sensorId));
+    } else {
+      Serial.println("No reply at 0x68 or 0x69. Check SDA GPIO4, SCL GPIO5, 3.3V and GND.");
+    }
+    return;
+  }
+  Serial.printf("Accelerometer at 0x%02X (WHO_AM_I 0x%02X). X=%+.2f Y=%+.2f Z=%+.2f g.\n",
+                unsigned(sensorAddress), unsigned(sensorId), gravity[0], gravity[1], gravity[2]);
+  Serial.printf("Screen tilt right=%+.2f down=%+.2f. Axes %d, %d.\n",
+                tilt(rightAxis), tilt(downAxis), int(rightAxis), int(downAxis));
+}
+
 void setLayout(uint8_t layout) {
   matrixLayout = layout;
   mappingTest = true;
@@ -411,16 +464,21 @@ void setLayout(uint8_t layout) {
 
 void calibrateTilt(char command) {
   if (sensorAddress == 0) {
-    Serial.println("Connect the MPU6050 before calibrating tilt.");
+    Serial.println("Connect the accelerometer before calibrating tilt.");
     return;
   }
-  const bool useX = fabsf(gravityX) >= fabsf(gravityY);
-  const float component = useX ? gravityX : gravityY;
-  if (fabsf(component) < 0.38f) {
-    Serial.println("Hold the edge lower and send the command again.");
+  int dominant = 0;
+  for (int i = 1; i < 3; ++i) {
+    if (fabsf(gravity[i]) > fabsf(gravity[dominant])) {
+      dominant = i;
+    }
+  }
+  const float component = gravity[dominant];
+  if (fabsf(component) < 0.75f) {
+    Serial.println("Hold the screen upright with the requested edge down and try again.");
     return;
   }
-  const int8_t axis = (useX ? 1 : 2) * (component > 0 ? 1 : -1);
+  const int8_t axis = (dominant + 1) * (component > 0 ? 1 : -1);
   if (command == 'r') {
     calibrationRight = axis;
     Serial.println("Right recorded. Now hold the bottom edge lower and send d.");
@@ -474,12 +532,7 @@ void readControls() {
         break;
       case '?':
         printControls();
-        if (sensorAddress == 0) {
-          Serial.println("MPU6050 unavailable. Check SDA GPIO4, SCL GPIO5 and power.");
-        } else {
-          Serial.printf("MPU6050 at 0x%02X. Tilt right=%+.2f down=%+.2f\n",
-                        unsigned(sensorAddress), tilt(rightAxis), tilt(downAxis));
-        }
+        printSensorStatus();
         break;
     }
   }
@@ -497,7 +550,7 @@ void setup() {
     if (settings.getBytes("axes", axes, sizeof(axes)) == sizeof(axes)) {
       const int a = axisNumber(axes[0]);
       const int b = axisNumber(axes[1]);
-      if ((a == 1 && b == 2) || (a == 2 && b == 1)) {
+      if (a >= 1 && a <= 3 && b >= 1 && b <= 3 && a != b) {
         rightAxis = axes[0];
         downAxis = axes[1];
       }
