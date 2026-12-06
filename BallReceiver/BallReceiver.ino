@@ -15,7 +15,7 @@
 constexpr uint8_t kDataPin = 6;
 constexpr int kSdaPin = 4;
 constexpr int kSclPin = 5;
-constexpr uint8_t kMpuAddress = 0x68;  // GY-521 AD0 is grounded.
+constexpr uint8_t kMpuAddresses[] = {0x68, 0x69};
 
 constexpr int kTileSize = 8;
 constexpr int kModuleColumns = 1;    // For the 16 x 24 screen, set to 2.
@@ -63,7 +63,7 @@ Adafruit_NeoPixel pixels(kPixelCount, kDataPin, NEO_GRB + NEO_KHZ800);
 Preferences settings;
 bool settingsReady = false;
 
-bool sensorReady = false;
+uint8_t sensorAddress = 0;
 bool sensorWarningPrinted = false;
 uint8_t sensorReadErrors = 0;
 uint32_t nextSensorAttempt = 0;
@@ -77,7 +77,6 @@ int8_t calibrationRight = 0;
 constexpr uint32_t kFrameMs = 20;
 constexpr float kTimeStep = kFrameMs / 1000.0f;
 constexpr float kAcceleration = 36.0f;
-constexpr float kEntryAcceleration = 22.0f;
 constexpr float kMaxSpeed = 14.0f;
 constexpr float kDrag = 0.965f;
 constexpr float kBounce = 0.2f;
@@ -90,7 +89,6 @@ struct Ball {
   float offsetY;
   float speedX;
   float speedY;
-  bool entering;
 };
 
 Ball balls[kPixelCount];
@@ -157,11 +155,11 @@ void receiveDrops() {
   }
 }
 
-bool readMpu(uint8_t reg, uint8_t* dest, size_t count) {
-  Wire.beginTransmission(kMpuAddress);
+bool readMpu(uint8_t address, uint8_t reg, uint8_t* dest, size_t count) {
+  Wire.beginTransmission(address);
   Wire.write(reg);
   if (Wire.endTransmission(false) != 0 ||
-      Wire.requestFrom(kMpuAddress, count, true) != count) {
+      Wire.requestFrom(address, count, true) != count) {
     return false;
   }
   for (size_t i = 0; i < count; ++i) {
@@ -170,51 +168,65 @@ bool readMpu(uint8_t reg, uint8_t* dest, size_t count) {
   return true;
 }
 
-bool writeMpu(uint8_t reg, uint8_t value) {
-  Wire.beginTransmission(kMpuAddress);
+bool writeMpu(uint8_t address, uint8_t reg, uint8_t value) {
+  Wire.beginTransmission(address);
   Wire.write(reg);
   Wire.write(value);
   return Wire.endTransmission() == 0;
 }
 
+bool readGravity(uint8_t address, float& x, float& y) {
+  uint8_t data[4];
+  if (!readMpu(address, 0x3B, data, sizeof(data))) {
+    return false;
+  }
+  const int16_t rawX = static_cast<int16_t>((uint16_t(data[0]) << 8) | data[1]);
+  const int16_t rawY = static_cast<int16_t>((uint16_t(data[2]) << 8) | data[3]);
+  // A stationary accelerometer measures proper acceleration, opposite gravity.
+  x = -rawX / 16384.0f;
+  y = -rawY / 16384.0f;
+  return true;
+}
+
 void updateSensor(uint32_t now) {
-  if (!sensorReady) {
+  if (sensorAddress == 0) {
     if (static_cast<int32_t>(now - nextSensorAttempt) < 0) {
       return;
     }
     nextSensorAttempt = now + 1000;
-    uint8_t who = 0;
-    // Wake the MPU-6050, enable its low-pass filter and select +/-2 g.
-    sensorReady = readMpu(0x75, &who, 1) && who == 0x68 &&
-                  writeMpu(0x6B, 0x01) && writeMpu(0x1A, 0x03) &&
-                  writeMpu(0x1C, 0x00);
-    if (sensorReady) {
-      sensorReadErrors = 0;
-      sensorWarningPrinted = false;
-      Serial.println("MPU6050 ready");
-    } else if (!sensorWarningPrinted) {
-      Serial.println("MPU6050 missing at 0x68. Testing with downward gravity.");
+    for (const uint8_t address : kMpuAddresses) {
+      uint8_t who;
+      // WHO_AM_I is 0x68 at either address. Wake the sensor, enable its filter and select +/-2 g.
+      if (readMpu(address, 0x75, &who, 1) && who == 0x68 &&
+          writeMpu(address, 0x6B, 0x01) && writeMpu(address, 0x1A, 0x03) &&
+          writeMpu(address, 0x1C, 0x00) && readGravity(address, gravityX, gravityY)) {
+        sensorAddress = address;
+        sensorReadErrors = 0;
+        sensorWarningPrinted = false;
+        Serial.printf("MPU6050 ready at 0x%02X.\n", unsigned(address));
+        return;
+      }
+    }
+    if (!sensorWarningPrinted) {
+      Serial.println("MPU6050 unavailable. Check SDA GPIO4, SCL GPIO5 and power. Motion paused.");
       sensorWarningPrinted = true;
     }
     return;
   }
 
-  uint8_t data[4];
-  if (!readMpu(0x3B, data, sizeof(data))) {
+  float x, y;
+  if (!readGravity(sensorAddress, x, y)) {
     if (++sensorReadErrors == 3) {
-      sensorReady = false;
+      sensorAddress = 0;
       nextSensorAttempt = now;
-      gravityX = 0;
-      gravityY = 0;
+      Serial.println("MPU6050 connection lost. Motion paused.");
+      sensorWarningPrinted = true;
     }
     return;
   }
   sensorReadErrors = 0;
-  const int16_t rawX = static_cast<int16_t>((uint16_t(data[0]) << 8) | data[1]);
-  const int16_t rawY = static_cast<int16_t>((uint16_t(data[2]) << 8) | data[3]);
-  // A stationary accelerometer measures proper acceleration, opposite gravity.
-  gravityX += (-rawX / 16384.0f - gravityX) * 0.23f;
-  gravityY += (-rawY / 16384.0f - gravityY) * 0.23f;
+  gravityX += (x - gravityX) * 0.23f;
+  gravityY += (y - gravityY) * 0.23f;
 }
 
 int axisNumber(int8_t axis) {
@@ -259,7 +271,7 @@ void spawnBall() {
     const int offset = (i + 1) / 2;
     const int x = kWidth / 2 + (i % 2 == 0 ? offset : -offset);
     if (isEmpty(x, 0)) {
-      balls[ballCount] = {x, 0, 0, -0.35f, 0, 4.5f, true};
+      balls[ballCount] = {x, 0, 0, 0, 0, 0};
       occupied[cellIndex(x, 0)] = ballCount;
       ++ballCount;
       --pendingDrops;
@@ -291,9 +303,6 @@ void advanceAxis(int ballIndex, bool horizontal) {
   }
 
   offset = direction * 0.49f;
-  if (!horizontal && direction > 0) {
-    ball.entering = false;
-  }
   if (!inside(nextX, nextY)) {
     speed = fabsf(speed) < 0.85f ? 0 : -speed * kBounce;
     return;
@@ -328,18 +337,20 @@ float accelerate(float speed, float acceleration) {
 }
 
 void stepPhysics() {
-  const float across = sensorReady ? tilt(rightAxis) * kAcceleration : 0;
-  const float down = sensorReady ? tilt(downAxis) * kAcceleration : kEntryAcceleration;
+  if (sensorAddress == 0) {
+    return;
+  }
+  const float across = tilt(rightAxis) * kAcceleration;
+  const float down = tilt(downAxis) * kAcceleration;
   for (int i = 0; i < ballCount; ++i) {
     const int index = reverseOrder ? ballCount - 1 - i : i;
     Ball& ball = balls[index];
     ball.speedX = accelerate(ball.speedX, across);
-    ball.speedY = accelerate(ball.speedY, ball.entering ? fmaxf(down, kEntryAcceleration) : down);
+    ball.speedY = accelerate(ball.speedY, down);
     advanceAxis(index, true);
     advanceAxis(index, false);
   }
   reverseOrder = !reverseOrder;
-  spawnBall();
 }
 
 uint16_t pixelIndex(int x, int y) {
@@ -385,7 +396,7 @@ void render() {
 
 void printControls() {
   Serial.println("m: mapping test on/off; 1/2: rows straight/zigzag; 3/4: columns straight/zigzag");
-  Serial.println("x/y: mirror matrix; r then d: calibrate tilt; c: clear balls");
+  Serial.println("x/y: mirror matrix; r then d: calibrate tilt; c: clear balls; ?: sensor status");
   Serial.println("Test: green top left, blue top right, red bottom left.");
 }
 
@@ -399,9 +410,13 @@ void setLayout(uint8_t layout) {
 }
 
 void calibrateTilt(char command) {
+  if (sensorAddress == 0) {
+    Serial.println("Connect the MPU6050 before calibrating tilt.");
+    return;
+  }
   const bool useX = fabsf(gravityX) >= fabsf(gravityY);
   const float component = useX ? gravityX : gravityY;
-  if (!sensorReady || fabsf(component) < 0.38f) {
+  if (fabsf(component) < 0.38f) {
     Serial.println("Hold the edge lower and send the command again.");
     return;
   }
@@ -459,6 +474,12 @@ void readControls() {
         break;
       case '?':
         printControls();
+        if (sensorAddress == 0) {
+          Serial.println("MPU6050 unavailable. Check SDA GPIO4, SCL GPIO5 and power.");
+        } else {
+          Serial.printf("MPU6050 at 0x%02X. Tilt right=%+.2f down=%+.2f\n",
+                        unsigned(sensorAddress), tilt(rightAxis), tilt(downAxis));
+        }
         break;
     }
   }
@@ -502,6 +523,7 @@ void loop() {
     }
     updateSensor(now);
     stepPhysics();
+    spawnBall();
     render();
   }
   delay(1);
