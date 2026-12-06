@@ -296,32 +296,36 @@ void spawnBall(float sidewaysTilt) {
   }
   int freeColumns[kWidth];
   int freeCount = 0;
-  for (int x = 0; x < kWidth; ++x) {
-    if (isEmpty(x, 0)) {
-      freeColumns[freeCount++] = x;
+  int freeRow = 0;
+  for (; freeRow < kHeight; ++freeRow) {
+    for (int x = 0; x < kWidth; ++x) {
+      if (isEmpty(x, freeRow)) {
+        freeColumns[freeCount++] = x;
+      }
+    }
+    if (freeCount > 0) {
+      break;
     }
   }
-  if (freeCount > 0) {
-    const int x = freeColumns[esp_random() % freeCount];
-    // Aim into the tilt while keeping an inward push for a level screen.
-    balls[ballCount] = {x, 0, 0, 0, sidewaysTilt * kLaunchSpeed, kLaunchSpeed};
-    occupied[cellIndex(x, 0)] = ballCount;
-    ++ballCount;
-    --pendingDrops;
+  if (freeCount == 0) {
     return;
   }
-  // Push a jammed column toward the first free cell, one cell per frame.
-  // Every cell above this gap is occupied, so the gap works back to the top.
-  for (int cell = kWidth; cell < kPixelCount; ++cell) {
-    if (occupied[cell] < 0) {
-      const int ballIndex = occupied[cell - kWidth];
-      Ball& ball = balls[ballIndex];
-      moveBall(ballIndex, ball.x, ball.y + 1);
-      ball.offsetY = 0;
-      ball.speedY = 0;
-      return;
-    }
+
+  const int x = freeColumns[esp_random() % freeCount];
+  // If the top is blocked, make room in the selected column before the next physics step.
+  for (int y = freeRow; y > 0; --y) {
+    const int ballIndex = occupied[cellIndex(x, y - 1)];
+    Ball& ball = balls[ballIndex];
+    moveBall(ballIndex, x, y);
+    ball.offsetY = 0;
+    ball.speedY = 0;
   }
+
+  // Aim into the tilt while keeping an inward push for a level screen.
+  balls[ballCount] = {x, 0, 0, 0, sidewaysTilt * kLaunchSpeed, kLaunchSpeed};
+  occupied[cellIndex(x, 0)] = ballCount;
+  ++ballCount;
+  --pendingDrops;
 }
 
 void advanceAxis(int ballIndex, bool horizontal) {
