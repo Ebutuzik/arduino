@@ -341,16 +341,13 @@ void clearScreen() {
   displayDirty = true;
 }
 
-int findSpawnX() {
-  // Scan outward from the top center in single-pixel steps.
-  for (int i = 0; i <= kWidth - kBallSize; ++i) {
-    const int offset = (i + 1) / 2;
-    const int x = (kWidth - kBallSize) / 2 + (i % 2 == 0 ? offset : -offset);
-    if (canPlace(x, 0, -1)) {
-      return x;
-    }
+int findFreeX(int y, int stride) {
+  int freeColumns[kWidth];
+  int freeCount = 0;
+  for (int x = 0; x <= kWidth - kBallSize; x += stride) {
+    if (canPlace(x, y, -1)) freeColumns[freeCount++] = x;
   }
-  return -1;
+  return freeCount ? freeColumns[esp_random() % freeCount] : -1;
 }
 
 int makeSpawnRoom() {
@@ -365,18 +362,15 @@ int makeSpawnRoom() {
     ball.y = ((ball.y + kBallSize - 1) / kBallSize) * kBallSize;
     markBall(ball, i);
   }
-  // The first empty slot has a solid column above it. Shift that column down.
+  // Every column above the first row with a gap is solid.
   for (int y = 0; y < kHeight; y += kBallSize) {
-    for (int x = 0; x < kWidth; x += kBallSize) {
-      if (occupied[cellIndex(x, y)] >= 0) {
-        continue;
-      }
-      for (int row = y; row > 0; row -= kBallSize) {
-        const int index = occupied[cellIndex(x, row - kBallSize)];
-        moveBall(index, x, row);
-      }
-      return x;
+    const int x = findFreeX(y, kBallSize);
+    if (x < 0) continue;
+    for (int row = y; row > 0; row -= kBallSize) {
+      const int index = occupied[cellIndex(x, row - kBallSize)];
+      moveBall(index, x, row);
     }
+    return x;
   }
   return -1;
 }
@@ -385,7 +379,7 @@ void spawnBall() {
   if (pendingDrops == 0 || ballCount >= kMaxBalls) {
     return;
   }
-  int x = findSpawnX();
+  int x = findFreeX(0, 1);
   if (x < 0) {
     x = makeSpawnRoom();
   }
