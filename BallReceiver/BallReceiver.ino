@@ -6,6 +6,7 @@
 #include <WiFi.h>
 #include <Wire.h>
 #include <esp_now.h>
+#include <esp_random.h>
 #include <esp_wifi.h>
 #include <freertos/FreeRTOS.h>
 #include <freertos/queue.h>
@@ -23,7 +24,10 @@ constexpr int kModuleRows = 1;       // For the 16 x 24 screen, set to 3.
 constexpr int kWidth = kModuleColumns * kTileSize;
 constexpr int kHeight = kModuleRows * kTileSize;
 constexpr int kPixelCount = kWidth * kHeight;
-constexpr uint8_t kRed = 32;         // Raw PWM value, out of 255.
+constexpr uint8_t kBrightness = 32;  // Raw PWM value, out of 255.
+const uint32_t kRed = Adafruit_NeoPixel::Color(kBrightness, 0, 0);
+const uint32_t kGreen = Adafruit_NeoPixel::Color(0, kBrightness, 0);
+const uint32_t kBlue = Adafruit_NeoPixel::Color(0, 0, kBrightness);
 
 constexpr uint8_t kColumnsFirst = 1;
 constexpr uint8_t kZigzag = 2;
@@ -91,6 +95,7 @@ struct Ball {
   float offsetY;
   float speedX;
   float speedY;
+  uint32_t color;
 };
 
 Ball balls[kPixelCount];
@@ -296,8 +301,9 @@ void spawnBall() {
     const int offset = (i + 1) / 2;
     const int x = kWidth / 2 + (i % 2 == 0 ? offset : -offset);
     if (isEmpty(x, 0)) {
+      const uint32_t color = (esp_random() & 1u) ? kRed : kBlue;
       // Roll in from the top even when the screen lies level and gravity is out of plane.
-      balls[ballCount] = {x, 0, 0, 0, 0, kLaunchSpeed};
+      balls[ballCount] = {x, 0, 0, 0, 0, kLaunchSpeed, color};
       occupied[cellIndex(x, 0)] = ballCount;
       ++ballCount;
       --pendingDrops;
@@ -418,13 +424,14 @@ void render() {
   pixels.clear();
   if (mappingTest) {
     for (int i = 0; i < 3; ++i) {
-      pixels.setPixelColor(pixelIndex(i, 0), 0, kRed, 0);
-      pixels.setPixelColor(pixelIndex(kWidth - 1, i), 0, 0, kRed);
+      pixels.setPixelColor(pixelIndex(i, 0), kGreen);
+      pixels.setPixelColor(pixelIndex(kWidth - 1, i), kBlue);
     }
-    pixels.setPixelColor(pixelIndex(0, kHeight - 1), kRed, 0, 0);
+    pixels.setPixelColor(pixelIndex(0, kHeight - 1), kRed);
   } else {
     for (int i = 0; i < ballCount; ++i) {
-      pixels.setPixelColor(pixelIndex(balls[i].x, balls[i].y), kRed, 0, 0);
+      const Ball& ball = balls[i];
+      pixels.setPixelColor(pixelIndex(ball.x, ball.y), ball.color);
     }
   }
   pixels.show();
