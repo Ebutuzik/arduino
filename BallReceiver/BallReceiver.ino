@@ -74,6 +74,9 @@ bool sensorWarningPrinted = false;
 uint8_t sensorReadErrors = 0;
 uint32_t nextSensorAttempt = 0;
 float gravity[3] = {};
+constexpr float kShakeThresholdG = 1.8f;
+constexpr uint32_t kShakeQuietMs = 500;
+uint32_t lastShakePeakAt = 0u - kShakeQuietMs;  // Allow the first shake immediately.
 // Signed axis numbers 1, 2 and 3 select sensor X, Y and Z.
 int8_t rightAxis = -1;
 int8_t downAxis = 2;
@@ -205,6 +208,19 @@ bool readGravity(uint8_t address, float (&sample)[3]) {
   return true;
 }
 
+bool detectShake(const float (&sample)[3], uint32_t now) {
+  // Use the unfiltered magnitude so a brief jolt counts in any orientation.
+  const float magnitudeSq = sample[0] * sample[0] + sample[1] * sample[1] +
+                            sample[2] * sample[2];
+  if (magnitudeSq < kShakeThresholdG * kShakeThresholdG) {
+    return false;
+  }
+  // Treat successive peaks as one shake until the device settles.
+  const bool newShake = now - lastShakePeakAt >= kShakeQuietMs;
+  lastShakePeakAt = now;
+  return newShake;
+}
+
 void updateSensor(uint32_t now) {
   if (sensorAddress == 0) {
     if (static_cast<int32_t>(now - nextSensorAttempt) < 0) {
@@ -246,6 +262,11 @@ void updateSensor(uint32_t now) {
     return;
   }
   sensorReadErrors = 0;
+  if (detectShake(sample, now)) {
+    mappingTest = false;
+    clearScreen();
+    Serial.println("Shake detected. Screen cleared.");
+  }
   for (int i = 0; i < 3; ++i) {
     gravity[i] += (sample[i] - gravity[i]) * 0.23f;
   }
