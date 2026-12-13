@@ -10,6 +10,8 @@
 #include <esp_wifi.h>
 #include <freertos/FreeRTOS.h>
 #include <freertos/queue.h>
+#include <freertos/task.h>
+#include <atomic>
 #include <math.h>
 #include <string.h>
 
@@ -19,19 +21,28 @@ constexpr int kSclPin = 5;
 constexpr uint8_t kMpuAddresses[] = {0x68, 0x69};
 
 constexpr int kTileSize = 8;
-constexpr int kModuleColumns = 1;    // For the 16 x 24 screen, set to 2.
-constexpr int kModuleRows = 1;       // For the 16 x 24 screen, set to 3.
+// Front view: M1 -> M2 on top, M4 <- M3 below. All four modules face the same way.
+constexpr int kModuleColumns = 2;
+constexpr int kModuleRows = 2;
 constexpr int kWidth = kModuleColumns * kTileSize;
 constexpr int kHeight = kModuleRows * kTileSize;
 constexpr int kPixelCount = kWidth * kHeight;
-constexpr uint8_t kRed = 32;         // Raw PWM value, out of 255.
+constexpr int kBallSize = 2;
+constexpr int kMaxBalls = (kWidth / kBallSize) * (kHeight / kBallSize);
+static_assert(kWidth % kBallSize == 0 && kHeight % kBallSize == 0,
+              "The screen must fit a whole number of balls");
+constexpr uint8_t kBrightness = 32;  // Raw PWM value, out of 255.
+const uint32_t kRed = Adafruit_NeoPixel::Color(kBrightness, 0, 0);
+const uint32_t kGreen = Adafruit_NeoPixel::Color(0, kBrightness, 0);
+const uint32_t kBlue = Adafruit_NeoPixel::Color(0, 0, kBrightness);
+const uint32_t kYellow = Adafruit_NeoPixel::Color(kBrightness, kBrightness, 0);
 
 constexpr uint8_t kColumnsFirst = 1;
 constexpr uint8_t kZigzag = 2;
 constexpr uint8_t kFlipX = 4;
 constexpr uint8_t kFlipY = 8;
-// Front view, with the module installed as in the assembly drawing.
-constexpr uint8_t kDefaultLayout = kColumnsFirst | kFlipX | kFlipY;
+// Front view of QYF-0728: LED 0 is bottom right; each row runs right to left.
+constexpr uint8_t kDefaultLayout = kFlipX | kFlipY;
 uint8_t matrixLayout = kDefaultLayout;
 bool mappingTest = false;
 
@@ -71,35 +82,49 @@ bool sensorWarningPrinted = false;
 uint8_t sensorReadErrors = 0;
 uint32_t nextSensorAttempt = 0;
 float gravity[3] = {};
-// Signed axis numbers 1, 2 and 3 select sensor X, Y and Z.
+// Calibrated back-mounted sensor: screen right is -X, down is -Y.
+// The saved r/d calibration overrides these defaults.
 int8_t rightAxis = -1;
-int8_t downAxis = 2;
+int8_t downAxis = -2;
 int8_t calibrationRight = 0;
 
-constexpr uint32_t kFrameMs = 20;
-constexpr float kTimeStep = kFrameMs / 1000.0f;
-constexpr float kAcceleration = 36.0f;
-constexpr float kLaunchSpeed = 11.5f;
-constexpr float kMaxSpeed = 14.0f;
-constexpr float kRollingDrag = 0.992f;
-constexpr float kBounce = 0.2f;
-static_assert(kMaxSpeed * kTimeStep < 0.5f, "Physics step may skip a cell");
+constexpr uint32_t kSensorMs = 10;
+constexpr uint32_t kFastStepMs = 18;
+constexpr uint32_t kSlowStepMs = 90;
+constexpr uint32_t kRefreshMs = 1000;  // Also recover if matrix power comes on late.
+constexpr int kStill = -1;
+uint32_t lastSensorAt = 0;
+uint32_t lastStepAt = 0;
+uint32_t lastFrameAt = 0;
+uint32_t stepMs = kFastStepMs;
+int sector = kStill;  // Clockwise from screen right in 22.5-degree increments.
+bool settled = true;
+bool displayDirty = true;
+
+struct LedFrame {
+  uint32_t color[kPixelCount];
+};
+QueueHandle_t frames = nullptr;
+std::atomic<uint32_t> lastShowUs{0};
+uint32_t maxStepUs = 0;
+uint32_t maxSensorUs = 0;
+uint32_t maxLoopUs = 0;
+uint32_t lastLoopUs = 0;
+uint32_t frameCount = 0;
+uint32_t statsSince = 0;
 
 struct Ball {
+  // Top-left pixel of the square, in screen coordinates.
   int x;
   int y;
-  float offsetX;
-  float offsetY;
-  float speedX;
-  float speedY;
+  uint32_t color;
 };
 
-Ball balls[kPixelCount];
+Ball balls[kMaxBalls];
 int16_t occupied[kPixelCount];
 int ballCount = 0;
 int pendingDrops = 0;
-bool reverseOrder = false;
-uint32_t lastFrameAt = 0;
+uint32_t shuffleState = 1;
 
 void onReceive(const esp_now_recv_info_t*, const uint8_t* data, int length) {
   if (length != static_cast<int>(sizeof(RadioPacket))) {
@@ -108,7 +133,7 @@ void onReceive(const esp_now_recv_info_t*, const uint8_t* data, int length) {
   RadioPacket packet;
   memcpy(&packet, data, sizeof(packet));
   if (packet.magic == kMagic && packet.kind == kDrop) {
-    // Keep game state and the LED driver on the Arduino loop task.
+    // The Wi-Fi callback only queues packets. The loop owns the simulation.
     xQueueSend(drops, &packet, 0);
   }
 }
@@ -143,8 +168,9 @@ void receiveDrops() {
       }
     }
 
-    if (reply.kind != kAck) {
-      const bool canAccept = ballCount + pendingDrops < kPixelCount;
+    const bool fresh = reply.kind != kAck;
+    if (fresh) {
+      const bool canAccept = ballCount + pendingDrops < kMaxBalls;
       if (canAccept) {
         ++pendingDrops;
       }
@@ -152,9 +178,11 @@ void receiveDrops() {
                canAccept ? kAccepted : kFull, {0, 0}};
       replies[nextReply] = reply;
       nextReply = (nextReply + 1) % kReplyHistory;
-      Serial.println(canAccept ? "Drop received" : "Screen full");
     }
     esp_now_send(kBroadcast, reinterpret_cast<const uint8_t*>(&reply), sizeof(reply));
+    if (fresh && Serial.availableForWrite() >= 16) {
+      Serial.println(reply.result == kAccepted ? "Drop received" : "Screen full");
+    }
   }
 }
 
@@ -245,7 +273,7 @@ void updateSensor(uint32_t now) {
   }
   sensorReadErrors = 0;
   for (int i = 0; i < 3; ++i) {
-    gravity[i] += (sample[i] - gravity[i]) * 0.23f;
+    gravity[i] += (sample[i] - gravity[i]) * 0.50f;
   }
 }
 
@@ -267,19 +295,40 @@ int cellIndex(int x, int y) {
 }
 
 bool inside(int x, int y) {
-  return x >= 0 && x < kWidth && y >= 0 && y < kHeight;
+  return x >= 0 && x + kBallSize <= kWidth && y >= 0 && y + kBallSize <= kHeight;
 }
 
-bool isEmpty(int x, int y) {
-  return inside(x, y) && occupied[cellIndex(x, y)] < 0;
+// A one-pixel step overlaps part of the moving ball's own footprint.
+int blockerAt(int x, int y, int self) {
+  for (int dy = 0; dy < kBallSize; ++dy) {
+    for (int dx = 0; dx < kBallSize; ++dx) {
+      const int owner = occupied[cellIndex(x + dx, y + dy)];
+      if (owner >= 0 && owner != self) {
+        return owner;
+      }
+    }
+  }
+  return -1;
+}
+
+bool canPlace(int x, int y, int self) {
+  return inside(x, y) && blockerAt(x, y, self) < 0;
+}
+
+void markBall(const Ball& ball, int owner) {
+  for (int dy = 0; dy < kBallSize; ++dy) {
+    for (int dx = 0; dx < kBallSize; ++dx) {
+      occupied[cellIndex(ball.x + dx, ball.y + dy)] = owner;
+    }
+  }
 }
 
 void moveBall(int ballIndex, int x, int y) {
   Ball& ball = balls[ballIndex];
-  occupied[cellIndex(ball.x, ball.y)] = -1;
+  markBall(ball, -1);
   ball.x = x;
   ball.y = y;
-  occupied[cellIndex(x, y)] = ballIndex;
+  markBall(ball, ballIndex);
 }
 
 void clearScreen() {
@@ -288,113 +337,153 @@ void clearScreen() {
   }
   ballCount = 0;
   pendingDrops = 0;
+  settled = true;
+  displayDirty = true;
 }
 
-void spawnBall(float sidewaysTilt) {
-  if (pendingDrops == 0) {
-    return;
-  }
+int findFreeX(int y, int stride) {
   int freeColumns[kWidth];
   int freeCount = 0;
-  int freeRow = 0;
-  for (; freeRow < kHeight; ++freeRow) {
-    for (int x = 0; x < kWidth; ++x) {
-      if (isEmpty(x, freeRow)) {
-        freeColumns[freeCount++] = x;
-      }
-    }
-    if (freeCount > 0) {
-      break;
-    }
+  for (int x = 0; x <= kWidth - kBallSize; x += stride) {
+    if (canPlace(x, y, -1)) freeColumns[freeCount++] = x;
   }
-  if (freeCount == 0) {
-    return;
-  }
-
-  const int x = freeColumns[esp_random() % freeCount];
-  // If the top is blocked, make room in the selected column before the next physics step.
-  for (int y = freeRow; y > 0; --y) {
-    const int ballIndex = occupied[cellIndex(x, y - 1)];
-    Ball& ball = balls[ballIndex];
-    moveBall(ballIndex, x, y);
-    ball.offsetY = 0;
-    ball.speedY = 0;
-  }
-
-  // Aim into the tilt while keeping an inward push for a level screen.
-  balls[ballCount] = {x, 0, 0, 0, sidewaysTilt * kLaunchSpeed, kLaunchSpeed};
-  occupied[cellIndex(x, 0)] = ballCount;
-  ++ballCount;
-  --pendingDrops;
+  return freeCount ? freeColumns[esp_random() % freeCount] : -1;
 }
 
-void advanceAxis(int ballIndex, bool horizontal) {
-  Ball& ball = balls[ballIndex];
-  float& offset = horizontal ? ball.offsetX : ball.offsetY;
-  float& speed = horizontal ? ball.speedX : ball.speedY;
-  const float nextOffset = offset + speed * kTimeStep;
-  if (fabsf(nextOffset) < 0.5f) {
-    offset = nextOffset;
-    return;
+int makeSpawnRoom() {
+  // Only when jammed, close one-pixel gaps. Rounding each axis consistently
+  // preserves separation of any two squares at least one ball width apart.
+  for (int16_t& cell : occupied) {
+    cell = -1;
   }
-
-  const int direction = nextOffset > 0 ? 1 : -1;
-  const int nextX = ball.x + (horizontal ? direction : 0);
-  const int nextY = ball.y + (horizontal ? 0 : direction);
-  if (isEmpty(nextX, nextY)) {
-    moveBall(ballIndex, nextX, nextY);
-    offset = nextOffset - direction;
-    return;
-  }
-
-  offset = direction * 0.49f;
-  if (!inside(nextX, nextY)) {
-    speed = fabsf(speed) < 0.85f ? 0 : -speed * kBounce;
-    return;
-  }
-
-  Ball& other = balls[occupied[cellIndex(nextX, nextY)]];
-  float& otherSpeed = horizontal ? other.speedX : other.speedY;
-  const float relative = speed - otherSpeed;
-  if (relative * direction <= 0) {
-    return;
-  }
-  // Equal masses, with a damped rebound along the collision axis.
-  const float impulse = relative * (1.0f + kBounce) * 0.5f;
-  speed -= impulse;
-  otherSpeed += impulse;
-  if (fabsf(relative) > 1.4f) {
-    // Let balls roll around each other along either screen axis.
-    float& sideSpeed = horizontal ? ball.speedY : ball.speedX;
-    const int preferred = fabsf(sideSpeed) > 0.25f ?
-        (sideSpeed > 0 ? 1 : -1) : (ballIndex % 2 == 0 ? 1 : -1);
-    const int sides[] = {preferred, -preferred};
-    for (const int side : sides) {
-      const int sideX = horizontal ? 0 : side;
-      const int sideY = horizontal ? side : 0;
-      if (isEmpty(ball.x + sideX, ball.y + sideY) && isEmpty(nextX + sideX, nextY + sideY)) {
-        sideSpeed = side * fmaxf(fabsf(sideSpeed), 3.5f);
-        break;
-      }
-    }
-  }
-}
-
-float accelerate(float speed, float acceleration) {
-  const float nextSpeed = (speed + acceleration * kTimeStep) * kRollingDrag;
-  return fmaxf(-kMaxSpeed, fminf(kMaxSpeed, nextSpeed));
-}
-
-void stepPhysics(float across, float down) {
   for (int i = 0; i < ballCount; ++i) {
-    const int index = reverseOrder ? ballCount - 1 - i : i;
-    Ball& ball = balls[index];
-    ball.speedX = accelerate(ball.speedX, across);
-    ball.speedY = accelerate(ball.speedY, down);
-    advanceAxis(index, true);
-    advanceAxis(index, false);
+    Ball& ball = balls[i];
+    ball.x = (ball.x / kBallSize) * kBallSize;
+    ball.y = ((ball.y + kBallSize - 1) / kBallSize) * kBallSize;
+    markBall(ball, i);
   }
-  reverseOrder = !reverseOrder;
+  // Every column above the first row with a gap is solid.
+  for (int y = 0; y < kHeight; y += kBallSize) {
+    const int x = findFreeX(y, kBallSize);
+    if (x < 0) continue;
+    for (int row = y; row > 0; row -= kBallSize) {
+      const int index = occupied[cellIndex(x, row - kBallSize)];
+      moveBall(index, x, row);
+    }
+    return x;
+  }
+  return -1;
+}
+
+void spawnBall() {
+  if (pendingDrops == 0 || ballCount >= kMaxBalls) {
+    return;
+  }
+  int x = findFreeX(0, 1);
+  if (x < 0) {
+    x = makeSpawnRoom();
+  }
+  if (x >= 0) {
+    const uint32_t color = (esp_random() & 1u) ? kRed : kBlue;
+    balls[ballCount] = {x, 0, color};
+    markBall(balls[ballCount], ballCount);
+    ++ballCount;
+    --pendingDrops;
+    settled = false;
+    displayDirty = true;
+  }
+}
+
+// Calculate one shared direction and step period per sensor sample.
+// Sector 0 is right, 4 is down, 8 is left, 12 is up.
+void updateMotion() {
+  const float x = sensorAddress ? tilt(rightAxis) : 0.0f;
+  const float y = sensorAddress ? tilt(downAxis) : 1.0f;
+  const float strength = fminf(1.0f, sqrtf(x * x + y * y));
+  // Hysteresis keeps a stationary panel from creeping on a table.
+  int direction = kStill;
+  if (strength > (sector == kStill ? 0.075f : 0.045f)) {
+    direction = int(lroundf(atan2f(y, x) * (8.0f / PI)) + 16) & 15;
+  }
+  if (direction != sector) {
+    sector = direction;
+    settled = false;
+  }
+  const float slope = 1.0f - strength;
+  stepMs = kFastStepMs + uint32_t((kSlowStepMs - kFastStepMs) * slope * slope + 0.5f);
+}
+
+// Local PRNG for movement order only. The color still comes from esp_random().
+uint32_t nextShuffle() {
+  shuffleState ^= shuffleState << 13;
+  shuffleState ^= shuffleState >> 17;
+  shuffleState ^= shuffleState << 5;
+  return shuffleState;
+}
+
+constexpr int8_t kDx[] = {1, 1, 0, -1, -1, -1, 0, 1};
+constexpr int8_t kDy[] = {0, 1, 1, 1, 0, -1, -1, -1};
+
+bool tryMove(int index, int dir) {
+  const int x = balls[index].x + kDx[dir];
+  const int y = balls[index].y + kDy[dir];
+  if (!canPlace(x, y, index)) {
+    return false;
+  }
+  moveBall(index, x, y);
+  return true;
+}
+
+// A 2x2 square stacked on another cannot clear it in a single diagonal
+// step. Allow one lateral step only if a downhill opening exists beyond it.
+bool spillSideways(int index, int forward, int side) {
+  const int x = balls[index].x + kDx[forward];
+  const int y = balls[index].y + kDy[forward];
+  if (canPlace(x + kDx[side], y + kDy[side], index)) {
+    moveBall(index, x + kDx[side], y + kDy[side]);
+    return true;
+  }
+  return canPlace(x + kBallSize * kDx[side], y + kBallSize * kDy[side], index)
+      && tryMove(index, side);
+}
+
+bool moveGrain(int index) {
+  // For each quadrant: first axis, diagonal and second axis, clockwise.
+  const int a = (sector / 4) * 2;
+  const int diagonal = a + 1;
+  const int b = (a + 2) & 7;
+  switch (sector & 3) {
+    case 0: {
+      if (tryMove(index, a)) return true;
+      if (!inside(balls[index].x + kDx[a], balls[index].y + kDy[a])) return false;
+      const int side = (nextShuffle() & 1) ? b : (b + 4) & 7;
+      return spillSideways(index, a, side) || spillSideways(index, a, (side + 4) & 7);
+    }
+    case 1:
+      return tryMove(index, a) || tryMove(index, diagonal) || tryMove(index, b);
+    case 2:
+      if (tryMove(index, diagonal)) return true;
+      return (nextShuffle() & 1) ? (tryMove(index, a) || tryMove(index, b))
+                                 : (tryMove(index, b) || tryMove(index, a));
+    default:
+      return tryMove(index, b) || tryMove(index, diagonal) || tryMove(index, a);
+  }
+}
+
+bool stepPhysics() {
+  if (sector == kStill || settled || ballCount == 0) return false;
+  // Random sampling without replacement: every grain moves at most once.
+  uint16_t order[kMaxBalls];
+  for (int i = 0; i < ballCount; ++i) order[i] = i;
+  bool moved = false;
+  for (int remaining = ballCount; remaining > 0; --remaining) {
+    const int pick = ((nextShuffle() >> 16) * remaining) >> 16;
+    const int index = order[pick];
+    order[pick] = order[remaining - 1];
+    if (moveGrain(index)) moved = true;
+  }
+  settled = !moved;
+  return moved;
 }
 
 uint16_t pixelIndex(int x, int y) {
@@ -422,26 +511,88 @@ uint16_t pixelIndex(int x, int y) {
   return tile * kTileSize * kTileSize + line * kTileSize + along;
 }
 
-void render() {
-  pixels.clear();
+void buildFrame(LedFrame& frame) {
+  for (uint32_t& c : frame.color) c = 0;
   if (mappingTest) {
     for (int i = 0; i < 3; ++i) {
-      pixels.setPixelColor(pixelIndex(i, 0), 0, kRed, 0);
-      pixels.setPixelColor(pixelIndex(kWidth - 1, i), 0, 0, kRed);
+      frame.color[pixelIndex(i, 0)] = kGreen;
+      frame.color[pixelIndex(kWidth - 1, i)] = kBlue;
     }
-    pixels.setPixelColor(pixelIndex(0, kHeight - 1), kRed, 0, 0);
+    frame.color[pixelIndex(0, kHeight - 1)] = kRed;
+    frame.color[pixelIndex(kWidth - 1, kHeight - 1)] = kYellow;
   } else {
     for (int i = 0; i < ballCount; ++i) {
-      pixels.setPixelColor(pixelIndex(balls[i].x, balls[i].y), kRed, 0, 0);
+      const Ball& ball = balls[i];
+      for (int dy = 0; dy < kBallSize; ++dy) {
+        for (int dx = 0; dx < kBallSize; ++dx) {
+          frame.color[pixelIndex(ball.x + dx, ball.y + dy)] = ball.color;
+        }
+      }
     }
   }
+}
+
+void showFrame(const LedFrame& frame) {
+  for (int i = 0; i < kPixelCount; ++i) {
+    pixels.setPixelColor(i, frame.color[i]);
+  }
+  const uint32_t started = micros();
   pixels.show();
+  lastShowUs.store(micros() - started, std::memory_order_relaxed);
+}
+
+void displayTask(void*) {
+  LedFrame frame;
+  for (;;) {
+    if (xQueueReceive(frames, &frame, portMAX_DELAY) == pdTRUE) {
+      showFrame(frame);
+    }
+  }
+}
+
+void startDisplay() {
+  pixels.begin();
+  frames = xQueueCreate(1, sizeof(LedFrame));
+  if (frames && xTaskCreate(displayTask, "matrix", 4096, nullptr, 1, nullptr) != pdPASS) {
+    vQueueDelete(frames);
+    frames = nullptr;
+  }
+  if (!frames) Serial.println("Using synchronous LED output.");
+}
+
+// Only the LED task touches NeoPixel while running asynchronously. The queue
+// owns a full copy, so the loop can accept the next drop during transmission.
+void render() {
+  LedFrame frame;
+  buildFrame(frame);
+  if (frames) {
+    xQueueOverwrite(frames, &frame);
+  } else {
+    showFrame(frame);
+  }
+  displayDirty = false;
+  ++frameCount;
+}
+
+void printPerformance() {
+  const uint32_t now = millis();
+  Serial.printf("Output %s, %lu frames queued in %lu ms, step interval %lu ms, sector %d.\n",
+                frames ? "async" : "sync", (unsigned long)frameCount,
+                (unsigned long)(now - statsSince), (unsigned long)stepMs, sector);
+  Serial.printf("us: LED last=%lu, sensor max=%lu, physics max=%lu, loop gap max=%lu.\n",
+                (unsigned long)lastShowUs.load(std::memory_order_relaxed),
+                (unsigned long)maxSensorUs, (unsigned long)maxStepUs, (unsigned long)maxLoopUs);
+  frameCount = maxStepUs = maxSensorUs = maxLoopUs = 0;
+  statsSince = now;
+  lastLoopUs = 0;
 }
 
 void printControls() {
+  Serial.printf("Screen %dx%d, layout %u, test %s, balls %d.\n",
+                kWidth, kHeight, unsigned(matrixLayout), mappingTest ? "on" : "off", ballCount);
   Serial.println("m: mapping test on/off; 1/2: rows straight/zigzag; 3/4: columns straight/zigzag");
-  Serial.println("x/y: mirror matrix; r then d: calibrate tilt; c: clear balls; ?: sensor status");
-  Serial.println("Test: green top left, blue top right, red bottom left.");
+  Serial.println("x/y: mirror matrix; r then d: calibrate tilt; c: clear balls; ?: status; p: timings");
+  Serial.println("Test: green top left, blue top right, red bottom left, yellow bottom right.");
 }
 
 void printSensorStatus() {
@@ -464,6 +615,7 @@ void printSensorStatus() {
 void setLayout(uint8_t layout) {
   matrixLayout = layout;
   mappingTest = true;
+  displayDirty = true;
   if (settingsReady) {
     settings.putUChar("layout", matrixLayout);
   }
@@ -512,6 +664,7 @@ void readControls() {
     switch (command) {
       case 'm':
         mappingTest = !mappingTest;
+        displayDirty = true;
         if (mappingTest) {
           printControls();
         }
@@ -538,6 +691,9 @@ void readControls() {
         clearScreen();
         Serial.println("Screen cleared.");
         break;
+      case 'p':
+        printPerformance();
+        break;
       case '?':
         printControls();
         printSensorStatus();
@@ -549,7 +705,7 @@ void readControls() {
 void setup() {
   Serial.begin(115200);
   clearScreen();
-  pixels.begin();
+  startDisplay();
   render();
   settingsReady = settings.begin("ball-screen", false);
   if (settingsReady) {
@@ -567,26 +723,44 @@ void setup() {
   Wire.begin(kSdaPin, kSclPin, 100000);
   Wire.setTimeOut(10);
   radioReady = startRadio();
+  shuffleState = esp_random() | 1u;
   Serial.println(radioReady ? "Ball receiver ready" : "ESP-NOW setup failed");
   printControls();
+  statsSince = millis();
+  lastSensorAt = statsSince - kSensorMs;
 }
 
 void loop() {
+  const uint32_t loopUs = micros();
+  if (lastLoopUs && loopUs - lastLoopUs > maxLoopUs) maxLoopUs = loopUs - lastLoopUs;
+  lastLoopUs = loopUs;
   if (radioReady) {
     receiveDrops();
   }
   readControls();
   const uint32_t now = millis();
-  if (now - lastFrameAt >= kFrameMs) {
-    lastFrameAt += kFrameMs;
-    if (now - lastFrameAt >= kFrameMs) {
-      lastFrameAt = now;
-    }
+  if (now - lastSensorAt >= kSensorMs) {
+    lastSensorAt = now;
+    const uint32_t start = micros();
     updateSensor(now);
-    const float sidewaysTilt = sensorAddress == 0 ? 0 : tilt(rightAxis);
-    const float downwardTilt = sensorAddress == 0 ? 1 : tilt(downAxis);
-    stepPhysics(sidewaysTilt * kAcceleration, downwardTilt * kAcceleration);
-    spawnBall(sidewaysTilt);
+    updateMotion();
+    const uint32_t elapsed = micros() - start;
+    if (elapsed > maxSensorUs) maxSensorUs = elapsed;
+  }
+  if (ballCount && !settled && sector != kStill && now - lastStepAt >= stepMs) {
+    lastStepAt = now;
+    const uint32_t start = micros();
+    if (stepPhysics() && !mappingTest) displayDirty = true;
+    const uint32_t elapsed = micros() - start;
+    if (elapsed > maxStepUs) maxStepUs = elapsed;
+  }
+  // Inserting a new grain need not wait for the next movement tick.
+  if (pendingDrops) {
+    if (!ballCount || settled) lastStepAt = now;
+    spawnBall();
+  }
+  if (displayDirty || now - lastFrameAt >= kRefreshMs) {
+    lastFrameAt = now;
     render();
   }
   delay(1);
