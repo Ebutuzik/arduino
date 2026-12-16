@@ -120,9 +120,12 @@ int8_t downAxis = -2;
 int8_t calibrationRight = 0;
 
 constexpr uint32_t kSensorMs = 10;
-constexpr uint32_t kFastStepMs = 18;
-constexpr uint32_t kInitialFallStepMs = 28;
-constexpr uint32_t kSlowStepMs = 90;
+constexpr uint32_t kFastStepMs = 20;
+constexpr uint32_t kInitialFallStepMs = 31;
+constexpr uint32_t kSlowStepMs = 100;
+constexpr uint32_t kCoastMs = 160;
+constexpr float kJoltThreshold = 0.50f;  // Change in normalized screen tilt.
+constexpr float kTiltBlend = 0.125f;     // Track the last ~80 ms at 10 ms per sample.
 constexpr uint32_t kRefreshMs = 1000;  // Also recover if matrix power comes on late.
 constexpr int kStill = -1;
 uint32_t lastSensorAt = 0;
@@ -132,6 +135,16 @@ uint32_t stepMs = kFastStepMs;
 int sector = kStill;  // Clockwise from screen right in 22.5-degree increments.
 bool settled = true;
 bool displayDirty = true;
+
+// All balls feel the same acceleration in the plane of the screen.
+struct MotionHistory {
+  float slowX, slowY;
+  bool ready = false;
+  float peakX = 0, peakY = 0;
+  float peakDeltaSq = 0;
+  uint32_t peakAt = 0;
+};
+MotionHistory motion = {};
 
 struct LedFrame {
   uint32_t color[kPixelCount];
@@ -383,6 +396,7 @@ void clearScreen() {
   }
   ballCount = 0;
   pendingDrops = 0;
+  motion = {};
   settled = true;
   displayDirty = true;
 }
@@ -501,11 +515,48 @@ void spawnBall(uint32_t now) {
   }
 }
 
+void applyInertia(float& x, float& y, uint32_t now) {
+  // Seed the reference from a live sample after startup, reset or reconnection.
+  const bool valid = sensorAddress && !sensorReadErrors && !mappingTest;
+  if (!valid || !motion.ready || !ballCount) {
+    motion = {x, y, valid};
+    return;
+  }
+
+  // Compare the current pull with the recent tilt, before adding any inertia.
+  const float dx = x - motion.slowX;
+  const float dy = y - motion.slowY;
+  motion.slowX += dx * kTiltBlend;
+  motion.slowY += dy * kTiltBlend;
+  if (now - motion.peakAt >= kCoastMs) motion.peakDeltaSq = 0;
+
+  // Follow the pull as it builds. Only a stronger jolt can reverse it early.
+  const float deltaSq = dx * dx + dy * dy;
+  const bool outward = dx * x + dy * y > 0;
+  const bool growing = (x - motion.peakX) * motion.peakX +
+                       (y - motion.peakY) * motion.peakY >= 0;
+  if (deltaSq > kJoltThreshold * kJoltThreshold && outward &&
+      (deltaSq > motion.peakDeltaSq || growing)) {
+    motion.peakX = x;
+    motion.peakY = y;
+    motion.peakDeltaSq = fmaxf(motion.peakDeltaSq, deltaSq);
+    motion.peakAt = now;
+  }
+  if (motion.peakDeltaSq > 0) {
+    // Ease back to live gravity without feeding the result into the sensor filter.
+    const float t = float(now - motion.peakAt) / kCoastMs;
+    const float blend = t * t * t;
+    x = motion.peakX + (x - motion.peakX) * blend;
+    y = motion.peakY + (y - motion.peakY) * blend;
+  }
+}
+
 // Calculate the shared direction and normal step period per sensor sample.
 // Sector 0 is right, 4 is down, 8 is left, 12 is up.
-void updateMotion() {
-  const float x = sensorAddress ? tilt(rightAxis) : 0.0f;
-  const float y = sensorAddress ? tilt(downAxis) : 1.0f;
+void updateMotion(uint32_t now) {
+  float x = sensorAddress ? tilt(rightAxis) : 0.0f;
+  float y = sensorAddress ? tilt(downAxis) : 1.0f;
+  applyInertia(x, y, now);
   const float strength = fminf(1.0f, sqrtf(x * x + y * y));
   // Hysteresis keeps a stationary panel from creeping on a table.
   int direction = kStill;
@@ -884,6 +935,7 @@ void calibrateTilt(char command) {
   }
   rightAxis = calibrationRight;
   downAxis = axis;
+  motion = {};
   calibrationRight = 0;
   if (settingsReady) {
     const int8_t axes[] = {rightAxis, downAxis};
@@ -978,7 +1030,7 @@ void loop() {
     lastSensorAt = now;
     const uint32_t start = micros();
     updateSensor(now);
-    if (mode == ScreenMode::BALLS) updateMotion();
+    if (mode == ScreenMode::BALLS) updateMotion(now);
     const uint32_t elapsed = micros() - start;
     if (elapsed > maxSensorUs) maxSensorUs = elapsed;
   }
