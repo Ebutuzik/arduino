@@ -56,7 +56,7 @@ M4 ← M3
 
 1. В Arduino IDE установите пакет плат **esp32 by Espressif Systems** версии 3.x или новее. Для всех плат выберите **ESP32C3 Dev Module** и включите **USB CDC On Boot** для монитора порта. [Установка пакета ESP32](https://docs.espressif.com/projects/arduino-esp32/en/latest/installing.html)
 2. Установите **Adafruit NeoPixel** через менеджер библиотек и загрузите [BallReceiver.ino](BallReceiver/BallReceiver.ino) на контроллер экрана. [Инструкция Adafruit](https://learn.adafruit.com/adafruit-neopixel-uberguide/arduino-library-installation)
-3. Откройте [BallSender.ino](BallSender/BallSender.ino). Для первого пульта оставьте строку `#define BALL_PROFILE Profile::RED` и загрузите скетч.
+3. Откройте [BallSender.ino](BallSender/BallSender.ino). По умолчанию выбран синий профиль. Для первого пульта укажите `#define BALL_PROFILE Profile::RED` и загрузите скетч.
 4. Выберите порт второго пульта, замените эту строку на `#define BALL_PROFILE Profile::BLUE` и загрузите тот же скетч. При запуске пульт выводит `Profile: RED` или `Profile: BLUE` в монитор порта на скорости 115200 бод.
 5. Включите матрицу и поочерёдно нажмите и отпустите кнопки. Проверьте, что первый пульт добавляет только красные шарики, второй — только синие. Затем отпустите обе кнопки одновременно. На свободном экране должно прибавиться по одному шарику каждого цвета.
 

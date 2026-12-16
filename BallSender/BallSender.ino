@@ -13,7 +13,7 @@ enum class Profile : uint8_t { RED = 1, BLUE = 2 };
 
 // Select Profile::RED or Profile::BLUE before uploading to each remote.
 #ifndef BALL_PROFILE
-#define BALL_PROFILE Profile::RED
+#define BALL_PROFILE Profile::BLUE
 #endif
 
 constexpr uint8_t kButtonPin = 3;
