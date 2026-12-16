@@ -9,6 +9,13 @@
 #include <freertos/queue.h>
 #include <string.h>
 
+enum class Profile : uint8_t { RED = 1, BLUE = 2 };
+
+// Select Profile::RED or Profile::BLUE before uploading to each remote.
+#ifndef BALL_PROFILE
+#define BALL_PROFILE Profile::BLUE
+#endif
+
 constexpr uint8_t kButtonPin = 3;
 constexpr uint8_t kLedPin = 4;
 constexpr uint32_t kDebounceMs = 12;
@@ -16,7 +23,7 @@ constexpr uint32_t kDebounceMs = 12;
 // Keep the channel and packet format identical in both sketches.
 constexpr uint8_t kChannel = 1;
 constexpr uint8_t kBroadcast[] = {0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF};
-constexpr uint32_t kMagic = 0x42414C31;
+constexpr uint32_t kMagic = 0x42414C32;  // BAL2: explicit color in drops and ACKs.
 constexpr uint8_t kDrop = 1;
 constexpr uint8_t kAck = 2;
 constexpr uint8_t kAccepted = 1;
@@ -31,7 +38,8 @@ struct RadioPacket {
   uint32_t sequence;
   uint8_t kind;
   uint8_t result;
-  uint8_t reserved[2];
+  Profile profile;
+  uint8_t reserved;
 };
 static_assert(sizeof(RadioPacket) == 16, "ESP-NOW packet layout changed");
 
@@ -54,7 +62,7 @@ void onReceive(const esp_now_recv_info_t*, const uint8_t* data, int length) {
   }
   RadioPacket packet;
   memcpy(&packet, data, sizeof(packet));
-  if (packet.magic == kMagic && packet.kind == kAck &&
+  if (packet.magic == kMagic && packet.kind == kAck && packet.profile == BALL_PROFILE &&
       (packet.result == kAccepted || packet.result == kFull)) {
     // The Wi-Fi callback runs in a separate task. Leave logging and retries to loop().
     xQueueSend(replies, &packet, 0);
@@ -121,7 +129,7 @@ void updateRadio(uint32_t now) {
       return;
     }
     --queuedReleases;
-    inFlight = {kMagic, radioSession, inFlight.sequence + 1, kDrop, 0, {0, 0}};
+    inFlight = {kMagic, radioSession, inFlight.sequence + 1, kDrop, 0, BALL_PROFILE, 0};
     attempts = 0;
     awaitingAck = true;
   }
@@ -144,6 +152,7 @@ void setup() {
   pinMode(kLedPin, OUTPUT);
   digitalWrite(kLedPin, LOW);
   Serial.begin(115200);
+  Serial.println(BALL_PROFILE == Profile::RED ? "Profile: RED" : "Profile: BLUE");
   radioReady = startRadio();
   Serial.println(radioReady ? "Ball sender ready" : "ESP-NOW setup failed");
 }

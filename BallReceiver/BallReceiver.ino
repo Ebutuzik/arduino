@@ -49,11 +49,12 @@ bool mappingTest = false;
 // Keep the channel and packet format identical in both sketches.
 constexpr uint8_t kChannel = 1;
 constexpr uint8_t kBroadcast[] = {0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF};
-constexpr uint32_t kMagic = 0x42414C31;
+constexpr uint32_t kMagic = 0x42414C32;  // BAL2: explicit color in drops and ACKs.
 constexpr uint8_t kDrop = 1;
 constexpr uint8_t kAck = 2;
 constexpr uint8_t kAccepted = 1;
 constexpr uint8_t kFull = 2;
+enum class Profile : uint8_t { RED = 1, BLUE = 2 };
 
 struct RadioPacket {
   uint32_t magic;
@@ -61,15 +62,20 @@ struct RadioPacket {
   uint32_t sequence;
   uint8_t kind;
   uint8_t result;
-  uint8_t reserved[2];
+  Profile profile;
+  uint8_t reserved;
 };
 static_assert(sizeof(RadioPacket) == 16, "ESP-NOW packet layout changed");
 
 QueueHandle_t drops = nullptr;
 bool radioReady = false;
 constexpr int kReplyHistory = 16;
-RadioPacket replies[kReplyHistory] = {};
-int nextReply = 0;
+struct ReplyHistory {
+  RadioPacket replies[kReplyHistory] = {};
+  int next = 0;
+};
+// A burst from one remote must not evict the other remote's pending ACK.
+ReplyHistory redHistory, blueHistory;
 
 Adafruit_NeoPixel pixels(kPixelCount, kDataPin, NEO_GRB + NEO_KHZ800);
 Preferences settings;
@@ -132,7 +138,8 @@ void onReceive(const esp_now_recv_info_t*, const uint8_t* data, int length) {
   }
   RadioPacket packet;
   memcpy(&packet, data, sizeof(packet));
-  if (packet.magic == kMagic && packet.kind == kDrop) {
+  if (packet.magic == kMagic && packet.kind == kDrop &&
+      (packet.profile == Profile::RED || packet.profile == Profile::BLUE)) {
     // The Wi-Fi callback only queues packets. The loop owns the simulation.
     xQueueSend(drops, &packet, 0);
   }
@@ -159,8 +166,9 @@ bool startRadio() {
 void receiveDrops() {
   RadioPacket request;
   for (int i = 0; i < 8 && xQueueReceive(drops, &request, 0) == pdTRUE; ++i) {
+    ReplyHistory& history = request.profile == Profile::RED ? redHistory : blueHistory;
     RadioPacket reply = {};
-    for (const RadioPacket& previous : replies) {
+    for (const RadioPacket& previous : history.replies) {
       if (previous.kind == kAck && previous.session == request.session &&
           previous.sequence == request.sequence) {
         reply = previous;
@@ -172,12 +180,14 @@ void receiveDrops() {
     if (fresh) {
       const bool canAccept = ballCount + pendingDrops < kMaxBalls;
       if (canAccept) {
+        // Pending balls follow the active ones in arrival order. Only their color is set.
+        balls[ballCount + pendingDrops].color = request.profile == Profile::RED ? kRed : kBlue;
         ++pendingDrops;
       }
       reply = {kMagic, request.session, request.sequence, kAck,
-               canAccept ? kAccepted : kFull, {0, 0}};
-      replies[nextReply] = reply;
-      nextReply = (nextReply + 1) % kReplyHistory;
+               canAccept ? kAccepted : kFull, request.profile, 0};
+      history.replies[history.next] = reply;
+      history.next = (history.next + 1) % kReplyHistory;
     }
     esp_now_send(kBroadcast, reinterpret_cast<const uint8_t*>(&reply), sizeof(reply));
     if (fresh && Serial.availableForWrite() >= 16) {
@@ -384,9 +394,10 @@ void spawnBall() {
     x = makeSpawnRoom();
   }
   if (x >= 0) {
-    const uint32_t color = (esp_random() & 1u) ? kRed : kBlue;
-    balls[ballCount] = {x, 0, color};
-    markBall(balls[ballCount], ballCount);
+    Ball& ball = balls[ballCount];
+    ball.x = x;
+    ball.y = 0;
+    markBall(ball, ballCount);
     ++ballCount;
     --pendingDrops;
     settled = false;
@@ -413,7 +424,7 @@ void updateMotion() {
   stepMs = kFastStepMs + uint32_t((kSlowStepMs - kFastStepMs) * slope * slope + 0.5f);
 }
 
-// Local PRNG for movement order only. The color still comes from esp_random().
+// Local PRNG for movement order only.
 uint32_t nextShuffle() {
   shuffleState ^= shuffleState << 13;
   shuffleState ^= shuffleState >> 17;
