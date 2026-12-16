@@ -27,10 +27,9 @@ constexpr int kModuleRows = 2;
 constexpr int kWidth = kModuleColumns * kTileSize;
 constexpr int kHeight = kModuleRows * kTileSize;
 constexpr int kPixelCount = kWidth * kHeight;
-constexpr int kBallSize = 2;
+constexpr int kBallSize = 3;
 constexpr int kMaxBalls = (kWidth / kBallSize) * (kHeight / kBallSize);
-static_assert(kWidth % kBallSize == 0 && kHeight % kBallSize == 0,
-              "The screen must fit a whole number of balls");
+static_assert(kMaxBalls > 0, "The screen must fit at least one ball");
 constexpr uint8_t kBrightness = 32;  // Raw PWM value, out of 255.
 const uint32_t kRed = Adafruit_NeoPixel::Color(kBrightness, 0, 0);
 const uint32_t kGreen = Adafruit_NeoPixel::Color(0, kBrightness, 0);
@@ -96,6 +95,7 @@ int8_t calibrationRight = 0;
 
 constexpr uint32_t kSensorMs = 10;
 constexpr uint32_t kFastStepMs = 18;
+constexpr uint32_t kInitialFallStepMs = 28;
 constexpr uint32_t kSlowStepMs = 90;
 constexpr uint32_t kRefreshMs = 1000;  // Also recover if matrix power comes on late.
 constexpr int kStill = -1;
@@ -124,6 +124,8 @@ struct Ball {
   int x;
   int y;
   uint32_t color;
+  uint32_t lastFallAt;
+  bool initialFall;
 };
 
 Ball balls[kMaxBalls];
@@ -361,22 +363,23 @@ int findFreeX(int y, int stride) {
 }
 
 int makeSpawnRoom() {
-  // Only when jammed, close one-pixel gaps. Rounding each axis consistently
-  // preserves separation of any two squares at least one ball width apart.
+  // Snap to a grid anchored at the bottom left only when the entrance jams.
+  // On a 16x16 screen the packed rows start at y = 1, 4, 7, 10 and 13.
+  constexpr int gridTop = kHeight % kBallSize;
   for (int16_t& cell : occupied) {
     cell = -1;
   }
   for (int i = 0; i < ballCount; ++i) {
     Ball& ball = balls[i];
-    ball.x = (ball.x / kBallSize) * kBallSize;
-    ball.y = ((ball.y + kBallSize - 1) / kBallSize) * kBallSize;
+    ball.x -= ball.x % kBallSize;
+    ball.y += (kHeight - ball.y) % kBallSize;
     markBall(ball, i);
   }
   // Every column above the first row with a gap is solid.
-  for (int y = 0; y < kHeight; y += kBallSize) {
+  for (int y = gridTop; y < kHeight; y += kBallSize) {
     const int x = findFreeX(y, kBallSize);
     if (x < 0) continue;
-    for (int row = y; row > 0; row -= kBallSize) {
+    for (int row = y; row > gridTop; row -= kBallSize) {
       const int index = occupied[cellIndex(x, row - kBallSize)];
       moveBall(index, x, row);
     }
@@ -385,7 +388,12 @@ int makeSpawnRoom() {
   return -1;
 }
 
-void spawnBall() {
+// Sectors 3, 4 and 5 all try straight down before any other direction.
+bool fastDownwardMotion() {
+  return sector >= 3 && sector <= 5 && stepMs < kInitialFallStepMs;
+}
+
+void spawnBall(uint32_t now) {
   if (pendingDrops == 0 || ballCount >= kMaxBalls) {
     return;
   }
@@ -397,6 +405,8 @@ void spawnBall() {
     Ball& ball = balls[ballCount];
     ball.x = x;
     ball.y = 0;
+    ball.initialFall = fastDownwardMotion();
+    ball.lastFallAt = now;
     markBall(ball, ballCount);
     ++ballCount;
     --pendingDrops;
@@ -405,7 +415,7 @@ void spawnBall() {
   }
 }
 
-// Calculate one shared direction and step period per sensor sample.
+// Calculate the shared direction and normal step period per sensor sample.
 // Sector 0 is right, 4 is down, 8 is left, 12 is up.
 void updateMotion() {
   const float x = sensorAddress ? tilt(rightAxis) : 0.0f;
@@ -416,12 +426,17 @@ void updateMotion() {
   if (strength > (sector == kStill ? 0.075f : 0.045f)) {
     direction = int(lroundf(atan2f(y, x) * (8.0f / PI)) + 16) & 15;
   }
+  const bool wasFastDownward = fastDownwardMotion();
   if (direction != sector) {
     sector = direction;
     settled = false;
   }
   const float slope = 1.0f - strength;
   stepMs = kFastStepMs + uint32_t((kSlowStepMs - kFastStepMs) * slope * slope + 0.5f);
+  if (wasFastDownward && !fastDownwardMotion()) {
+    // Tilting the panel away ends the initial fall, even if it later tilts back.
+    for (int i = 0; i < ballCount; ++i) balls[i].initialFall = false;
+  }
 }
 
 // Local PRNG for movement order only.
@@ -445,17 +460,17 @@ bool tryMove(int index, int dir) {
   return true;
 }
 
-// A 2x2 square stacked on another cannot clear it in a single diagonal
-// step. Allow one lateral step only if a downhill opening exists beyond it.
-bool spillSideways(int index, int forward, int side) {
-  const int x = balls[index].x + kDx[forward];
-  const int y = balls[index].y + kDy[forward];
-  if (canPlace(x + kDx[side], y + kDy[side], index)) {
-    moveBall(index, x + kDx[side], y + kDy[side]);
-    return true;
+// Look up to one ball width sideways. Only the last step can be diagonal.
+int spillDistance(int index, int forward, int side) {
+  int x = balls[index].x;
+  int y = balls[index].y;
+  for (int distance = 1; distance <= kBallSize; ++distance) {
+    x += kDx[side];
+    y += kDy[side];
+    if (canPlace(x + kDx[forward], y + kDy[forward], index)) return distance;
+    if (!canPlace(x, y, index)) break;
   }
-  return canPlace(x + kBallSize * kDx[side], y + kBallSize * kDy[side], index)
-      && tryMove(index, side);
+  return kBallSize + 1;
 }
 
 bool moveGrain(int index) {
@@ -467,8 +482,14 @@ bool moveGrain(int index) {
     case 0: {
       if (tryMove(index, a)) return true;
       if (!inside(balls[index].x + kDx[a], balls[index].y + kDy[a])) return false;
-      const int side = (nextShuffle() & 1) ? b : (b + 4) & 7;
-      return spillSideways(index, a, side) || spillSideways(index, a, (side + 4) & 7);
+      // Prefer the nearer opening so a second sideways step keeps its direction.
+      const int opposite = (b + 4) & 7;
+      const int cw = spillDistance(index, a, b);
+      const int ccw = spillDistance(index, a, opposite);
+      if (cw > kBallSize && ccw > kBallSize) return false;
+      const bool clockwise = cw == ccw ? (nextShuffle() & 1) : cw < ccw;
+      if (clockwise) return tryMove(index, cw == 1 ? diagonal : b);
+      return tryMove(index, ccw == 1 ? (a + 7) & 7 : opposite);
     }
     case 1:
       return tryMove(index, a) || tryMove(index, diagonal) || tryMove(index, b);
@@ -481,19 +502,37 @@ bool moveGrain(int index) {
   }
 }
 
-bool stepPhysics() {
+bool stepPhysics(uint32_t now) {
   if (sector == kStill || settled || ballCount == 0) return false;
-  // Random sampling without replacement: every grain moves at most once.
+  const bool normalStep = now - lastStepAt >= stepMs;
+  if (normalStep) lastStepAt = now;
+
+  // Each new ball has its own clock until it first touches a ball or the floor.
   uint16_t order[kMaxBalls];
-  for (int i = 0; i < ballCount; ++i) order[i] = i;
+  int due = 0;
+  for (int i = 0; i < ballCount; ++i) {
+    Ball& ball = balls[i];
+    if (ball.initialFall) {
+      const bool fallStep = now - ball.lastFallAt >= kInitialFallStepMs;
+      if (!normalStep && !fallStep) continue;
+      ball.initialFall = canPlace(ball.x, ball.y + 1, i);
+      if (ball.initialFall) {
+        if (!fallStep) continue;
+        ball.lastFallAt = now;
+      }
+    }
+    if (normalStep || ball.initialFall) order[due++] = i;
+  }
+  // Random sampling without replacement: every due grain moves at most once.
   bool moved = false;
-  for (int remaining = ballCount; remaining > 0; --remaining) {
+  for (int remaining = due; remaining > 0; --remaining) {
     const int pick = ((nextShuffle() >> 16) * remaining) >> 16;
     const int index = order[pick];
     order[pick] = order[remaining - 1];
     if (moveGrain(index)) moved = true;
   }
-  settled = !moved;
+  // A ball waiting for its own tick is still moving.
+  settled = !moved && due == ballCount;
   return moved;
 }
 
@@ -758,17 +797,16 @@ void loop() {
     const uint32_t elapsed = micros() - start;
     if (elapsed > maxSensorUs) maxSensorUs = elapsed;
   }
-  if (ballCount && !settled && sector != kStill && now - lastStepAt >= stepMs) {
-    lastStepAt = now;
+  if (ballCount && !settled && sector != kStill) {
     const uint32_t start = micros();
-    if (stepPhysics() && !mappingTest) displayDirty = true;
+    if (stepPhysics(now) && !mappingTest) displayDirty = true;
     const uint32_t elapsed = micros() - start;
     if (elapsed > maxStepUs) maxStepUs = elapsed;
   }
   // Inserting a new grain need not wait for the next movement tick.
   if (pendingDrops) {
     if (!ballCount || settled) lastStepAt = now;
-    spawnBall();
+    spawnBall(now);
   }
   if (displayDirty || now - lastFrameAt >= kRefreshMs) {
     lastFrameAt = now;
