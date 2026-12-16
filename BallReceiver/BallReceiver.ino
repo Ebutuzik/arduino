@@ -95,6 +95,7 @@ int8_t calibrationRight = 0;
 
 constexpr uint32_t kSensorMs = 10;
 constexpr uint32_t kFastStepMs = 18;
+constexpr uint32_t kInitialFallStepMs = 24;
 constexpr uint32_t kSlowStepMs = 90;
 constexpr uint32_t kRefreshMs = 1000;  // Also recover if matrix power comes on late.
 constexpr int kStill = -1;
@@ -123,6 +124,8 @@ struct Ball {
   int x;
   int y;
   uint32_t color;
+  uint32_t lastFallAt;
+  bool initialFall;
 };
 
 Ball balls[kMaxBalls];
@@ -385,7 +388,12 @@ int makeSpawnRoom() {
   return -1;
 }
 
-void spawnBall() {
+// Sectors 3, 4 and 5 all try straight down before any other direction.
+bool fastDownwardMotion() {
+  return sector >= 3 && sector <= 5 && stepMs < kInitialFallStepMs;
+}
+
+void spawnBall(uint32_t now) {
   if (pendingDrops == 0 || ballCount >= kMaxBalls) {
     return;
   }
@@ -397,6 +405,8 @@ void spawnBall() {
     Ball& ball = balls[ballCount];
     ball.x = x;
     ball.y = 0;
+    ball.initialFall = fastDownwardMotion();
+    ball.lastFallAt = now;
     markBall(ball, ballCount);
     ++ballCount;
     --pendingDrops;
@@ -405,7 +415,7 @@ void spawnBall() {
   }
 }
 
-// Calculate one shared direction and step period per sensor sample.
+// Calculate the shared direction and normal step period per sensor sample.
 // Sector 0 is right, 4 is down, 8 is left, 12 is up.
 void updateMotion() {
   const float x = sensorAddress ? tilt(rightAxis) : 0.0f;
@@ -416,12 +426,17 @@ void updateMotion() {
   if (strength > (sector == kStill ? 0.075f : 0.045f)) {
     direction = int(lroundf(atan2f(y, x) * (8.0f / PI)) + 16) & 15;
   }
+  const bool wasFastDownward = fastDownwardMotion();
   if (direction != sector) {
     sector = direction;
     settled = false;
   }
   const float slope = 1.0f - strength;
   stepMs = kFastStepMs + uint32_t((kSlowStepMs - kFastStepMs) * slope * slope + 0.5f);
+  if (wasFastDownward && !fastDownwardMotion()) {
+    // Tilting the panel away ends the initial fall, even if it later tilts back.
+    for (int i = 0; i < ballCount; ++i) balls[i].initialFall = false;
+  }
 }
 
 // Local PRNG for movement order only.
@@ -487,19 +502,37 @@ bool moveGrain(int index) {
   }
 }
 
-bool stepPhysics() {
+bool stepPhysics(uint32_t now) {
   if (sector == kStill || settled || ballCount == 0) return false;
-  // Random sampling without replacement: every grain moves at most once.
+  const bool normalStep = now - lastStepAt >= stepMs;
+  if (normalStep) lastStepAt = now;
+
+  // Each new ball has its own clock until it first touches a ball or the floor.
   uint16_t order[kMaxBalls];
-  for (int i = 0; i < ballCount; ++i) order[i] = i;
+  int due = 0;
+  for (int i = 0; i < ballCount; ++i) {
+    Ball& ball = balls[i];
+    if (ball.initialFall) {
+      const bool fallStep = now - ball.lastFallAt >= kInitialFallStepMs;
+      if (!normalStep && !fallStep) continue;
+      ball.initialFall = canPlace(ball.x, ball.y + 1, i);
+      if (ball.initialFall) {
+        if (!fallStep) continue;
+        ball.lastFallAt = now;
+      }
+    }
+    if (normalStep || ball.initialFall) order[due++] = i;
+  }
+  // Random sampling without replacement: every due grain moves at most once.
   bool moved = false;
-  for (int remaining = ballCount; remaining > 0; --remaining) {
+  for (int remaining = due; remaining > 0; --remaining) {
     const int pick = ((nextShuffle() >> 16) * remaining) >> 16;
     const int index = order[pick];
     order[pick] = order[remaining - 1];
     if (moveGrain(index)) moved = true;
   }
-  settled = !moved;
+  // A ball waiting for its own tick is still moving.
+  settled = !moved && due == ballCount;
   return moved;
 }
 
@@ -764,17 +797,16 @@ void loop() {
     const uint32_t elapsed = micros() - start;
     if (elapsed > maxSensorUs) maxSensorUs = elapsed;
   }
-  if (ballCount && !settled && sector != kStill && now - lastStepAt >= stepMs) {
-    lastStepAt = now;
+  if (ballCount && !settled && sector != kStill) {
     const uint32_t start = micros();
-    if (stepPhysics() && !mappingTest) displayDirty = true;
+    if (stepPhysics(now) && !mappingTest) displayDirty = true;
     const uint32_t elapsed = micros() - start;
     if (elapsed > maxStepUs) maxStepUs = elapsed;
   }
   // Inserting a new grain need not wait for the next movement tick.
   if (pendingDrops) {
     if (!ballCount || settled) lastStepAt = now;
-    spawnBall();
+    spawnBall(now);
   }
   if (displayDirty || now - lastFrameAt >= kRefreshMs) {
     lastFrameAt = now;
