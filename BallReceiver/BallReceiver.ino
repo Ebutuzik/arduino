@@ -95,7 +95,7 @@ int8_t calibrationRight = 0;
 
 constexpr uint32_t kSensorMs = 10;
 constexpr uint32_t kFastStepMs = 18;
-constexpr uint32_t kInitialFallStepMs = 24;
+constexpr uint32_t kInitialFallStepMs = 28;
 constexpr uint32_t kSlowStepMs = 90;
 constexpr uint32_t kRefreshMs = 1000;  // Also recover if matrix power comes on late.
 constexpr int kStill = -1;
