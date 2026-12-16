@@ -1,5 +1,5 @@
 // ESP32-C3 SuperMini, Arduino ESP32 core 3.x or later, Adafruit NeoPixel.
-// GPIO4 = SDA, GPIO5 = SCL, GPIO6 = 74AHCT125 input.
+// Button between GPIO3 and GND. GPIO4 = SDA, GPIO5 = SCL, GPIO6 = 74AHCT125 input.
 #include <Arduino.h>
 #include <Adafruit_NeoPixel.h>
 #include <Preferences.h>
@@ -11,10 +11,14 @@
 #include <freertos/FreeRTOS.h>
 #include <freertos/queue.h>
 #include <freertos/task.h>
+#include <algorithm>
 #include <atomic>
 #include <math.h>
 #include <string.h>
 
+constexpr uint8_t kButtonPin = 3;
+constexpr uint32_t kDebounceMs = 15;
+constexpr uint32_t kResetHoldMs = 2000;
 constexpr uint8_t kDataPin = 6;
 constexpr int kSdaPin = 4;
 constexpr int kSclPin = 5;
@@ -34,6 +38,8 @@ constexpr uint8_t kBrightness = 32;  // Raw PWM value, out of 255.
 const uint32_t kRed = Adafruit_NeoPixel::Color(kBrightness, 0, 0);
 const uint32_t kGreen = Adafruit_NeoPixel::Color(0, kBrightness, 0);
 const uint32_t kBlue = Adafruit_NeoPixel::Color(0, 0, kBrightness);
+// Share the single-color PWM budget between red and blue.
+const uint32_t kPurple = Adafruit_NeoPixel::Color(kBrightness / 3, 0, kBrightness - kBrightness / 3);
 const uint32_t kYellow = Adafruit_NeoPixel::Color(kBrightness, kBrightness, 0);
 
 constexpr uint8_t kColumnsFirst = 1;
@@ -44,6 +50,20 @@ constexpr uint8_t kFlipY = 8;
 constexpr uint8_t kDefaultLayout = kFlipX | kFlipY;
 uint8_t matrixLayout = kDefaultLayout;
 bool mappingTest = false;
+
+enum class ScreenMode { BALLS, DANCE, HEART };
+ScreenMode mode = ScreenMode::BALLS;
+constexpr uint32_t kDanceFrameMs = 20;
+constexpr uint32_t kJoinMs = 1000;
+constexpr uint32_t kLapMs = 2600;
+constexpr uint32_t kSpiralMs = 1400;
+constexpr uint32_t kBloomMs = 1000;
+constexpr uint32_t kDanceMs = kJoinMs + kLapMs + kSpiralMs + kBloomMs;
+uint32_t danceStartedAt = 0;
+uint32_t heartColor = 0;
+int orbitOrder[kMaxBalls];
+float orbitStart = 0;
+float orbitSpacing = 0;
 
 // Keep the channel and packet format identical in both sketches.
 constexpr uint8_t kChannel = 1;
@@ -66,6 +86,12 @@ struct RadioPacket {
 };
 static_assert(sizeof(RadioPacket) == 16, "ESP-NOW packet layout changed");
 
+// Tag packets locally so a queued request cannot cross a reset.
+struct QueuedDrop {
+  RadioPacket packet;
+  uint32_t generation;
+};
+std::atomic<uint32_t> dropGeneration{0};
 QueueHandle_t drops = nullptr;
 bool radioReady = false;
 constexpr int kReplyHistory = 16;
@@ -143,12 +169,13 @@ void onReceive(const esp_now_recv_info_t*, const uint8_t* data, int length) {
   if (packet.magic == kMagic && packet.kind == kDrop &&
       (packet.profile == Profile::RED || packet.profile == Profile::BLUE)) {
     // The Wi-Fi callback only queues packets. The loop owns the simulation.
-    xQueueSend(drops, &packet, 0);
+    const QueuedDrop drop{packet, dropGeneration.load(std::memory_order_relaxed)};
+    xQueueSend(drops, &drop, 0);
   }
 }
 
 bool startRadio() {
-  drops = xQueueCreate(16, sizeof(RadioPacket));
+  drops = xQueueCreate(16, sizeof(QueuedDrop));
   if (drops == nullptr || !WiFi.mode(WIFI_STA)) {
     return false;
   }
@@ -166,8 +193,9 @@ bool startRadio() {
 }
 
 void receiveDrops() {
-  RadioPacket request;
-  for (int i = 0; i < 8 && xQueueReceive(drops, &request, 0) == pdTRUE; ++i) {
+  QueuedDrop drop;
+  for (int i = 0; i < 8 && xQueueReceive(drops, &drop, 0) == pdTRUE; ++i) {
+    const RadioPacket& request = drop.packet;
     ReplyHistory& history = request.profile == Profile::RED ? redHistory : blueHistory;
     RadioPacket reply = {};
     for (const RadioPacket& previous : history.replies) {
@@ -180,7 +208,10 @@ void receiveDrops() {
 
     const bool fresh = reply.kind != kAck;
     if (fresh) {
-      const bool canAccept = ballCount + pendingDrops < kMaxBalls;
+      // Reply "full" even during the dance so the remote will not retry after reset.
+      const bool canAccept = mode == ScreenMode::BALLS &&
+          drop.generation == dropGeneration.load(std::memory_order_relaxed) &&
+          ballCount + pendingDrops < kMaxBalls;
       if (canAccept) {
         // Pending balls follow the active ones in arrival order. Only their color is set.
         balls[ballCount + pendingDrops].color = request.profile == Profile::RED ? kRed : kBlue;
@@ -344,6 +375,9 @@ void moveBall(int ballIndex, int x, int y) {
 }
 
 void clearScreen() {
+  dropGeneration.fetch_add(1, std::memory_order_relaxed);
+  mode = ScreenMode::BALLS;
+  mappingTest = false;
   for (int16_t& cell : occupied) {
     cell = -1;
   }
@@ -351,6 +385,58 @@ void clearScreen() {
   pendingDrops = 0;
   settled = true;
   displayDirty = true;
+}
+
+void startDance(uint32_t now) {
+  if (mode != ScreenMode::BALLS || mappingTest || !ballCount) return;
+  mode = ScreenMode::DANCE;
+  danceStartedAt = now;
+  pendingDrops = 0;
+  displayDirty = true;
+  heartColor = 0;
+
+  // Keep the balls in their original clockwise order as they spread onto the ring.
+  float angles[kMaxBalls];
+  for (int i = 0; i < ballCount; ++i) {
+    const Ball& ball = balls[i];
+    heartColor |= ball.color;
+    angles[i] = atan2f(ball.y - (kHeight - kBallSize) * 0.5f,
+                       ball.x - (kWidth - kBallSize) * 0.5f);
+    orbitOrder[i] = i;
+  }
+  if (heartColor == (kRed | kBlue)) heartColor = kPurple;
+  std::sort(orbitOrder, orbitOrder + ballCount, [&](int a, int b) {
+    return angles[a] < angles[b];
+  });
+  // Leave one gap to make rotation visible even on a crowded single-color ring.
+  orbitSpacing = TWO_PI / (ballCount + (ballCount >= 8 ? 1 : 0));
+  orbitStart = 0;
+  for (int i = 0; i < ballCount; ++i) {
+    orbitStart += angles[orbitOrder[i]] - i * orbitSpacing;
+  }
+  orbitStart /= ballCount;
+}
+
+void updateButton(uint32_t now) {
+  static bool rawPressed = false, stablePressed = false, longPress = false;
+  static uint32_t changedAt = 0, pressedAt = 0;
+  const bool pressed = digitalRead(kButtonPin) == LOW;
+  if (rawPressed != pressed) {
+    rawPressed = pressed;
+    changedAt = now;
+  }
+  // Latch the duration across millis() rollover, but act only on a stable release.
+  if (pressed && stablePressed && now - pressedAt >= kResetHoldMs) longPress = true;
+  if (pressed == stablePressed || now - changedAt < kDebounceMs) return;
+  stablePressed = pressed;
+  if (pressed) {
+    pressedAt = changedAt;
+    longPress = false;
+  } else if (longPress || changedAt - pressedAt >= kResetHoldMs) {
+    clearScreen();
+  } else {
+    startDance(now);
+  }
 }
 
 int findFreeX(int y, int stride) {
@@ -561,9 +647,103 @@ uint16_t pixelIndex(int x, int y) {
   return tile * kTileSize * kTileSize + line * kTileSize + along;
 }
 
-void buildFrame(LedFrame& frame) {
+float ease(float t) {
+  t = fminf(1.0f, fmaxf(0.0f, t));
+  return t * t * (3.0f - 2.0f * t);
+}
+
+// Ball and heart colors use only the red and blue channels.
+uint32_t redBlue(float red, float blue) {
+  return (uint32_t(red + 0.5f) << 16) | uint32_t(blue + 0.5f);
+}
+
+void drawDancer(LedFrame& frame, float x, float y, float size, uint32_t color, float mix) {
+  const float red = (color >> 16) * (1 - mix) + (heartColor >> 16) * mix;
+  const float blue = (color & 255) * (1 - mix) + (heartColor & 255) * mix;
+  // Fractional pixel coverage lets a square move smoothly between LEDs.
+  const float edge = (size + 1) * 0.5f;
+  for (int py = int(ceilf(y - edge)); py <= y + edge; ++py) {
+    if (py < 0 || py >= kHeight) continue;
+    const float wy = fminf(1, edge - fabsf(py - y));
+    for (int px = int(ceilf(x - edge)); px <= x + edge; ++px) {
+      if (px < 0 || px >= kWidth) continue;
+      const float weight = wy * fminf(1, edge - fabsf(px - x));
+      uint32_t& pixel = frame.color[pixelIndex(px, py)];
+      pixel = redBlue(fmaxf(pixel >> 16, red * weight), fmaxf(pixel & 255, blue * weight));
+    }
+  }
+}
+
+// Fraction of one LED covered by a scaled strip of the heart.
+float coverage(int pixel, float start, float end) {
+  return fmaxf(0, fminf(pixel + 1, end) - fmaxf(pixel, start));
+}
+
+void drawHeart(LedFrame& frame, float bloom) {
+  // Distances from the center seam to each edge of the right half, top to bottom.
+  static constexpr uint8_t outer[] = {5, 6, 7, 8, 8, 8, 8, 8, 7, 7, 6, 5, 4, 3, 2, 1};
+  static constexpr uint8_t inner[] = {2, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0};
+  const float scaleX = (2 + bloom * (kWidth - 2)) / 16;
+  const float scaleY = (2 + bloom * (kHeight - 2)) / 16;
+  for (int y = 0; y < kHeight; ++y) {
+    float light[kWidth / 2] = {};
+    for (int row = 0; row < 16; ++row) {
+      const float top = kHeight * 0.5f + (row - 8) * scaleY;
+      const float height = coverage(y, top, top + scaleY);
+      if (height == 0) continue;
+      for (int x = 0; x < kWidth / 2; ++x) {
+        light[x] += height * coverage(x, inner[row] * scaleX, outer[row] * scaleX);
+      }
+    }
+    // Keep the 2x2 center lit through the handoff from the spiral.
+    if (y == kHeight / 2 - 1 || y == kHeight / 2) light[0] = 1;
+    for (int x = 0; x < kWidth / 2; ++x) {
+      const float weight = bloom >= 1 ? roundf(light[x]) : ease(light[x]);
+      const uint32_t color = redBlue((heartColor >> 16) * weight, (heartColor & 255) * weight);
+      frame.color[pixelIndex(kWidth / 2 + x, y)] = color;
+      frame.color[pixelIndex(kWidth / 2 - 1 - x, y)] = color;
+    }
+  }
+}
+
+void drawDance(LedFrame& frame, uint32_t elapsed) {
+  constexpr uint32_t kSpiralStart = kJoinMs + kLapMs;
+  constexpr uint32_t kBloomStart = kSpiralStart + kSpiralMs;
+  if (elapsed >= kBloomStart) {
+    drawHeart(frame, ease(float(elapsed - kBloomStart) / kBloomMs));
+    return;
+  }
+
+  const float join = ease(float(elapsed) / kJoinMs);
+  const float spiral = ease((float(elapsed) - kSpiralStart) / kSpiralMs);
+  const float side = kWidth < kHeight ? kWidth : kHeight;
+  // Shrink the dancers on a crowded ring, then merge into the central 2x2 LEDs.
+  const float ringSize = fmaxf(1, fminf(kBallSize, 0.32f * side * orbitSpacing));
+  const float size = kBallSize + join * (ringSize - kBallSize) + spiral * (2 - ringSize);
+  const float radius = (side - ringSize) * 0.5f * (1 - spiral);
+  // Accelerate into the lap without reversing the direction of the leading ball.
+  const float turnMs = elapsed < kJoinMs ? 0.5f * elapsed * elapsed / kJoinMs
+                                         : elapsed - 0.5f * kJoinMs;
+  const float angle = orbitStart + TWO_PI * turnMs / kLapMs;
+  for (int i = 0; i < ballCount; ++i) {
+    const Ball& ball = balls[orbitOrder[i]];
+    const float phase = angle + i * orbitSpacing;
+    const float x = (kWidth - 1) * 0.5f + radius * cosf(phase);
+    const float y = (kHeight - 1) * 0.5f + radius * sinf(phase);
+    const float startX = ball.x + (kBallSize - 1) * 0.5f;
+    const float startY = ball.y + (kBallSize - 1) * 0.5f;
+    drawDancer(frame, startX + join * (x - startX), startY + join * (y - startY),
+               size, ball.color, spiral);
+  }
+}
+
+void buildFrame(LedFrame& frame, uint32_t now) {
   for (uint32_t& c : frame.color) c = 0;
-  if (mappingTest) {
+  if (mode == ScreenMode::DANCE) {
+    drawDance(frame, now - danceStartedAt);
+  } else if (mode == ScreenMode::HEART) {
+    drawHeart(frame, 1);
+  } else if (mappingTest) {
     for (int i = 0; i < 3; ++i) {
       frame.color[pixelIndex(i, 0)] = kGreen;
       frame.color[pixelIndex(kWidth - 1, i)] = kBlue;
@@ -612,15 +792,16 @@ void startDisplay() {
 
 // Only the LED task touches NeoPixel while running asynchronously. The queue
 // owns a full copy, so the loop can accept the next drop during transmission.
-void render() {
+void render(uint32_t now) {
   LedFrame frame;
-  buildFrame(frame);
+  buildFrame(frame, now);
   if (frames) {
     xQueueOverwrite(frames, &frame);
   } else {
     showFrame(frame);
   }
   displayDirty = false;
+  lastFrameAt = now;
   ++frameCount;
 }
 
@@ -640,6 +821,8 @@ void printPerformance() {
 void printControls() {
   Serial.printf("Screen %dx%d, layout %u, test %s, balls %d.\n",
                 kWidth, kHeight, unsigned(matrixLayout), mappingTest ? "on" : "off", ballCount);
+  Serial.printf("Mode: %s. GPIO3: release to dance, hold 2 s and release to clear.\n",
+                mode == ScreenMode::BALLS ? "balls" : mode == ScreenMode::DANCE ? "dance" : "heart");
   Serial.println("m: mapping test on/off; 1/2: rows straight/zigzag; 3/4: columns straight/zigzag");
   Serial.println("x/y: mirror matrix; r then d: calibrate tilt; c: clear balls; ?: status; p: timings");
   Serial.println("Test: green top left, blue top right, red bottom left, yellow bottom right.");
@@ -663,6 +846,7 @@ void printSensorStatus() {
 }
 
 void setLayout(uint8_t layout) {
+  if (mode != ScreenMode::BALLS) return;
   matrixLayout = layout;
   mappingTest = true;
   displayDirty = true;
@@ -713,6 +897,7 @@ void readControls() {
     const char command = Serial.read();
     switch (command) {
       case 'm':
+        if (mode != ScreenMode::BALLS) break;
         mappingTest = !mappingTest;
         displayDirty = true;
         if (mappingTest) {
@@ -753,10 +938,11 @@ void readControls() {
 }
 
 void setup() {
+  pinMode(kButtonPin, INPUT_PULLUP);
   Serial.begin(115200);
   clearScreen();
   startDisplay();
-  render();
+  render(millis());
   settingsReady = settings.begin("ball-screen", false);
   if (settingsReady) {
     matrixLayout = settings.getUChar("layout", kDefaultLayout) & 0x0F;
@@ -784,33 +970,40 @@ void loop() {
   const uint32_t loopUs = micros();
   if (lastLoopUs && loopUs - lastLoopUs > maxLoopUs) maxLoopUs = loopUs - lastLoopUs;
   lastLoopUs = loopUs;
-  if (radioReady) {
-    receiveDrops();
-  }
   readControls();
   const uint32_t now = millis();
+  updateButton(now);
+  if (radioReady) receiveDrops();
   if (now - lastSensorAt >= kSensorMs) {
     lastSensorAt = now;
     const uint32_t start = micros();
     updateSensor(now);
-    updateMotion();
+    if (mode == ScreenMode::BALLS) updateMotion();
     const uint32_t elapsed = micros() - start;
     if (elapsed > maxSensorUs) maxSensorUs = elapsed;
   }
-  if (ballCount && !settled && sector != kStill) {
-    const uint32_t start = micros();
-    if (stepPhysics(now) && !mappingTest) displayDirty = true;
-    const uint32_t elapsed = micros() - start;
-    if (elapsed > maxStepUs) maxStepUs = elapsed;
-  }
-  // Inserting a new grain need not wait for the next movement tick.
-  if (pendingDrops) {
-    if (!ballCount || settled) lastStepAt = now;
-    spawnBall(now);
+  if (mode == ScreenMode::BALLS) {
+    if (ballCount && !settled && sector != kStill) {
+      const uint32_t start = micros();
+      if (stepPhysics(now) && !mappingTest) displayDirty = true;
+      const uint32_t elapsed = micros() - start;
+      if (elapsed > maxStepUs) maxStepUs = elapsed;
+    }
+    // Inserting a new grain need not wait for the next movement tick.
+    if (pendingDrops) {
+      if (!ballCount || settled) lastStepAt = now;
+      spawnBall(now);
+    }
+  } else if (mode == ScreenMode::DANCE) {
+    if (now - danceStartedAt >= kDanceMs) {
+      mode = ScreenMode::HEART;
+      displayDirty = true;
+    } else if (now - lastFrameAt >= kDanceFrameMs) {
+      displayDirty = true;
+    }
   }
   if (displayDirty || now - lastFrameAt >= kRefreshMs) {
-    lastFrameAt = now;
-    render();
+    render(now);
   }
   delay(1);
 }
