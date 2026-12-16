@@ -113,6 +113,7 @@ bool sensorWarningPrinted = false;
 uint8_t sensorReadErrors = 0;
 uint32_t nextSensorAttempt = 0;
 float gravity[3] = {};
+bool reducedLoad = false;
 // Calibrated back-mounted sensor: screen right is -X, down is -Y.
 // The saved r/d calibration overrides these defaults.
 int8_t rightAxis = -1;
@@ -120,12 +121,15 @@ int8_t downAxis = -2;
 int8_t calibrationRight = 0;
 
 constexpr uint32_t kSensorMs = 10;
-constexpr uint32_t kFastStepMs = 20;
-constexpr uint32_t kInitialFallStepMs = 31;
-constexpr uint32_t kSlowStepMs = 100;
-constexpr float kGravityReturnRate = 0.85f;  // After a jolt only. 1.0 restores the 160 ms response.
+constexpr uint32_t kFastStepMs = 28;
+constexpr uint32_t kInitialFallStepMs = 36;
+constexpr uint32_t kSlowStepMs = 80;
+constexpr float kGravityReturnRate = 0.60f;  // After a jolt only. 1.0 restores the 160 ms response.
 constexpr uint32_t kCoastMs = uint32_t(160.0f / kGravityReturnRate + 0.5f);
 constexpr float kJoltThreshold = 0.50f;  // Change in normalized screen tilt.
+constexpr float kLiftThreshold = 0.26f;  // Drop in pull along the recent downhill direction.
+constexpr float kLightLoadG = 0.85f;  // Upper limit for the assisted lift.
+constexpr float kLiftGain = 1.25f;
 constexpr float kTiltBlend = 0.125f;     // Track the last ~80 ms at 10 ms per sample.
 constexpr uint32_t kRefreshMs = 1000;  // Also recover if matrix power comes on late.
 constexpr int kStill = -1;
@@ -329,6 +333,10 @@ void updateSensor(uint32_t now) {
     return;
   }
   sensorReadErrors = 0;
+  // Measure before filtering: averaging two different orientations can
+  // briefly look like a drop in acceleration even during a normal rotation.
+  const float loadSq = sample[0] * sample[0] + sample[1] * sample[1] + sample[2] * sample[2];
+  reducedLoad = loadSq < kLightLoadG * kLightLoadG;
   for (int i = 0; i < 3; ++i) {
     gravity[i] += (sample[i] - gravity[i]) * 0.50f;
   }
@@ -527,19 +535,27 @@ void applyInertia(float& x, float& y, uint32_t now) {
   // Compare the current pull with the recent tilt, before adding any inertia.
   const float dx = x - motion.slowX;
   const float dy = y - motion.slowY;
+  const float unloading = -(dx * motion.slowX + dy * motion.slowY);
   motion.slowX += dx * kTiltBlend;
   motion.slowY += dy * kTiltBlend;
   if (now - motion.peakAt >= kCoastMs) motion.peakDeltaSq = 0;
 
-  // Follow the pull as it builds. Only a stronger jolt can reverse it early.
+  // An upright panel can briefly feel lighter without reversing gravity.
+  // Use the change in pull to launch the balls. A normal tilt keeps the
+  // three-axis acceleration near 1 g even as its screen projection shrinks.
   const float deltaSq = dx * dx + dy * dy;
-  const bool outward = dx * x + dy * y > 0;
-  const bool growing = (x - motion.peakX) * motion.peakX +
-                       (y - motion.peakY) * motion.peakY >= 0;
-  if (deltaSq > kJoltThreshold * kJoltThreshold && outward &&
-      (deltaSq > motion.peakDeltaSq || growing)) {
-    motion.peakX = x;
-    motion.peakY = y;
+  const bool outward = dx * x + dy * y > 0 && deltaSq > kJoltThreshold * kJoltThreshold;
+  const bool lift = reducedLoad && unloading > kLiftThreshold;
+  const float gain = lift ? fminf(kLiftGain, kLightLoadG / sqrtf(deltaSq)) : 1.0f;
+  const float kickX = lift ? dx * gain : x;
+  const float kickY = lift ? dy * gain : y;
+
+  // Follow the pull as it builds. Only a stronger jolt can reverse it early.
+  const bool growing = (kickX - motion.peakX) * motion.peakX +
+                       (kickY - motion.peakY) * motion.peakY >= 0;
+  if ((lift || outward) && (deltaSq > motion.peakDeltaSq || growing)) {
+    motion.peakX = kickX;
+    motion.peakY = kickY;
     motion.peakDeltaSq = fmaxf(motion.peakDeltaSq, deltaSq);
     motion.peakAt = now;
   }
