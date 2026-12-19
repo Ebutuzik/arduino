@@ -31,7 +31,7 @@ constexpr int kModuleRows = 2;
 constexpr int kWidth = kModuleColumns * kTileSize;
 constexpr int kHeight = kModuleRows * kTileSize;
 constexpr int kPixelCount = kWidth * kHeight;
-constexpr int kBallSize = 3;
+constexpr int kBallSize = 4;
 constexpr int kMaxBalls = (kWidth / kBallSize) * (kHeight / kBallSize);
 static_assert(kMaxBalls > 0, "The screen must fit at least one ball");
 constexpr uint8_t kBrightness = 32;  // Raw PWM value, out of 255.
@@ -164,7 +164,7 @@ uint32_t frameCount = 0;
 uint32_t statsSince = 0;
 
 struct Ball {
-  // Top-left pixel of the square, in screen coordinates.
+  // The full bounding box, including the four dark corners, blocks other balls.
   int x;
   int y;
   uint32_t color;
@@ -473,7 +473,7 @@ int findFreeX(int y, int stride) {
 
 int makeSpawnRoom() {
   // Snap to a grid anchored at the bottom left only when the entrance jams.
-  // On a 16x16 screen the packed rows start at y = 1, 4, 7, 10 and 13.
+  // On a 16x16 screen the packed rows start at y = 0, 4, 8 and 12.
   constexpr int gridTop = kHeight % kBallSize;
   for (int16_t& cell : occupied) {
     cell = -1;
@@ -725,17 +725,25 @@ uint32_t redBlue(float red, float blue) {
   return (uint32_t(red + 0.5f) << 16) | uint32_t(blue + 0.5f);
 }
 
-void drawDancer(LedFrame& frame, float x, float y, float size, uint32_t color, float mix) {
+void drawBall(LedFrame& frame, float x, float y, float size, uint32_t color, float mix) {
   const float red = (color >> 16) * (1 - mix) + (heartColor >> 16) * mix;
   const float blue = (color & 255) * (1 - mix) + (heartColor & 255) * mix;
-  // Fractional pixel coverage lets a square move smoothly between LEDs.
+  // Average a 4x2 and a 2x4 bar: full center, half-lit sides, dark corners.
+  // Fractional coverage keeps the same shape as the ball moves onto the ring.
   const float edge = (size + 1) * 0.5f;
-  for (int py = int(ceilf(y - edge)); py <= y + edge; ++py) {
+  const float core = fminf(edge, 1.5f);  // Both bars shrink together below 2 LEDs.
+  for (int py = int(floorf(y - edge)) + 1; py < y + edge; ++py) {
     if (py < 0 || py >= kHeight) continue;
-    const float wy = fminf(1, edge - fabsf(py - y));
-    for (int px = int(ceilf(x - edge)); px <= x + edge; ++px) {
+    const float dy = fabsf(py - y);
+    const float wy = fminf(1, edge - dy);
+    const float cy = fminf(1, fmaxf(0, core - dy));
+    for (int px = int(floorf(x - edge)) + 1; px < x + edge; ++px) {
       if (px < 0 || px >= kWidth) continue;
-      const float weight = wy * fminf(1, edge - fabsf(px - x));
+      const float dx = fabsf(px - x);
+      const float wx = fminf(1, edge - dx);
+      const float cx = fminf(1, fmaxf(0, core - dx));
+      const float weight = 0.5f * (wx * cy + cx * wy);
+      if (weight == 0) continue;
       uint32_t& pixel = frame.color[pixelIndex(px, py)];
       pixel = redBlue(fmaxf(pixel >> 16, red * weight), fmaxf(pixel & 255, blue * weight));
     }
@@ -800,8 +808,8 @@ void drawDance(LedFrame& frame, uint32_t elapsed) {
     const float y = (kHeight - 1) * 0.5f + radius * sinf(phase);
     const float startX = ball.x + (kBallSize - 1) * 0.5f;
     const float startY = ball.y + (kBallSize - 1) * 0.5f;
-    drawDancer(frame, startX + join * (x - startX), startY + join * (y - startY),
-               size, ball.color, spiral);
+    drawBall(frame, startX + join * (x - startX), startY + join * (y - startY),
+             size, ball.color, spiral);
   }
 }
 
@@ -819,13 +827,10 @@ void buildFrame(LedFrame& frame, uint32_t now) {
     frame.color[pixelIndex(0, kHeight - 1)] = kRed;
     frame.color[pixelIndex(kWidth - 1, kHeight - 1)] = kYellow;
   } else {
+    constexpr float center = (kBallSize - 1) * 0.5f;
     for (int i = 0; i < ballCount; ++i) {
       const Ball& ball = balls[i];
-      for (int dy = 0; dy < kBallSize; ++dy) {
-        for (int dx = 0; dx < kBallSize; ++dx) {
-          frame.color[pixelIndex(ball.x + dx, ball.y + dy)] = ball.color;
-        }
-      }
+      drawBall(frame, ball.x + center, ball.y + center, kBallSize, ball.color, 0);
     }
   }
 }
