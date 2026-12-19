@@ -18,7 +18,7 @@
 
 constexpr uint8_t kButtonPin = 3;
 constexpr uint32_t kDebounceMs = 15;
-constexpr uint32_t kResetHoldMs = 2000;
+constexpr uint32_t kResetHoldMs = 1500;
 constexpr uint8_t kDataPin = 6;
 constexpr int kSdaPin = 4;
 constexpr int kSclPin = 5;
@@ -31,7 +31,8 @@ constexpr int kModuleRows = 2;
 constexpr int kWidth = kModuleColumns * kTileSize;
 constexpr int kHeight = kModuleRows * kTileSize;
 constexpr int kPixelCount = kWidth * kHeight;
-constexpr int kBallSize = 3;
+constexpr int kBallSize = 4;
+constexpr float kBallCenter = (kBallSize - 1) * 0.5f;
 constexpr int kMaxBalls = (kWidth / kBallSize) * (kHeight / kBallSize);
 static_assert(kMaxBalls > 0, "The screen must fit at least one ball");
 constexpr uint8_t kBrightness = 32;  // Raw PWM value, out of 255.
@@ -124,6 +125,8 @@ constexpr uint32_t kSensorMs = 10;
 constexpr uint32_t kFastStepMs = 28;
 constexpr uint32_t kInitialFallStepMs = 36;
 constexpr uint32_t kSlowStepMs = 80;
+// Allow time to transmit a complete frame on both supported panel sizes.
+constexpr uint32_t kRollFrameMs = kPixelCount <= 256 ? 10 : 14;
 constexpr float kGravityReturnRate = 0.60f;  // After a jolt only. 1.0 restores the 160 ms response.
 constexpr uint32_t kCoastMs = uint32_t(160.0f / kGravityReturnRate + 0.5f);
 constexpr float kJoltThreshold = 0.50f;  // Change in normalized screen tilt.
@@ -140,6 +143,7 @@ uint32_t stepMs = kFastStepMs;
 int sector = kStill;  // Clockwise from screen right in 22.5-degree increments.
 bool settled = true;
 bool displayDirty = true;
+bool rolling = false;
 
 // All balls feel the same acceleration in the plane of the screen.
 struct MotionHistory {
@@ -154,6 +158,12 @@ MotionHistory motion = {};
 struct LedFrame {
   uint32_t color[kPixelCount];
 };
+
+// One extra row and column allow fractional positions between LEDs.
+struct BallSprite {
+  float light[kBallSize + 1][kBallSize + 1] = {};
+};
+
 QueueHandle_t frames = nullptr;
 std::atomic<uint32_t> lastShowUs{0};
 uint32_t maxStepUs = 0;
@@ -164,12 +174,16 @@ uint32_t frameCount = 0;
 uint32_t statsSince = 0;
 
 struct Ball {
-  // Top-left pixel of the square, in screen coordinates.
+  // The full bounding box, including the four dark corners, blocks other balls.
   int x;
   int y;
   uint32_t color;
   uint32_t lastFallAt;
   bool initialFall;
+  // Only the display interpolates a step. Collisions use the new x,y immediately.
+  int8_t rollDx, rollDy;
+  uint8_t rollDurationMs;
+  uint32_t rollStartedAt;
 };
 
 Ball balls[kMaxBalls];
@@ -407,6 +421,7 @@ void clearScreen() {
   pendingDrops = 0;
   motion = {};
   settled = true;
+  rolling = false;
   displayDirty = true;
 }
 
@@ -473,7 +488,7 @@ int findFreeX(int y, int stride) {
 
 int makeSpawnRoom() {
   // Snap to a grid anchored at the bottom left only when the entrance jams.
-  // On a 16x16 screen the packed rows start at y = 1, 4, 7, 10 and 13.
+  // On a 16x16 screen the packed rows start at y = 0, 4, 8 and 12.
   constexpr int gridTop = kHeight % kBallSize;
   for (int16_t& cell : occupied) {
     cell = -1;
@@ -482,6 +497,7 @@ int makeSpawnRoom() {
     Ball& ball = balls[i];
     ball.x -= ball.x % kBallSize;
     ball.y += (kHeight - ball.y) % kBallSize;
+    ball.rollDurationMs = 0;
     markBall(ball, i);
   }
   // Every column above the first row with a gap is solid.
@@ -516,6 +532,7 @@ void spawnBall(uint32_t now) {
     ball.y = 0;
     ball.initialFall = fastDownwardMotion();
     ball.lastFallAt = now;
+    ball.rollDurationMs = 0;
     markBall(ball, ballCount);
     ++ballCount;
     --pendingDrops;
@@ -683,7 +700,14 @@ bool stepPhysics(uint32_t now) {
     const int pick = ((nextShuffle() >> 16) * remaining) >> 16;
     const int index = order[pick];
     order[pick] = order[remaining - 1];
-    if (moveGrain(index)) moved = true;
+    Ball& ball = balls[index];
+    const int oldX = ball.x, oldY = ball.y;
+    if (!moveGrain(index)) continue;
+    moved = true;
+    ball.rollDx = ball.x - oldX;
+    ball.rollDy = ball.y - oldY;
+    ball.rollStartedAt = now;
+    ball.rollDurationMs = ball.rollDx ? stepMs : 0;
   }
   // A ball waiting for its own tick is still moving.
   settled = !moved && due == ballCount;
@@ -725,17 +749,62 @@ uint32_t redBlue(float red, float blue) {
   return (uint32_t(red + 0.5f) << 16) | uint32_t(blue + 0.5f);
 }
 
-void drawDancer(LedFrame& frame, float x, float y, float size, uint32_t color, float mix) {
+// Show the first fraction immediately, then finish before the next physics step.
+float remainingStep(const Ball& ball, uint32_t now) {
+  const uint32_t elapsed = now - ball.rollStartedAt;
+  if (elapsed >= ball.rollDurationMs) return 0;
+  return fmaxf(0, 1 - float(elapsed + kRollFrameMs) / ball.rollDurationMs);
+}
+
+// Rotate a same-color stripe in the ball's own coordinates, then distribute
+// each LED's light between neighboring pixels for fractional screen positions.
+void paintStripe(BallSprite& sprite, float left, float top) {
+  // No-slip rolling: horizontal travel divided by the ball radius, in radians.
+  const float angle = left * (2.0f / kBallSize);
+  const float nx = cosf(angle), ny = sinf(angle);
+  const float fx = left - floorf(left), fy = top - floorf(top);
+  for (int j = 0; j < kBallSize; ++j) {
+    for (int i = 0; i < kBallSize; ++i) {
+      const float dx = i - kBallCenter, dy = j - kBallCenter;
+      if (dx * dx + dy * dy >= kBallSize * kBallSize * 0.25f) continue;
+      const float across = fabsf(dx * nx + dy * ny);
+      const float band = fminf(1, fmaxf(0, 1.75f - 1.65f * across));
+      const float level = 0.25f + 0.75f * band;
+      const float a = level * (1 - fx), b = level * fx;
+      sprite.light[j][i]         += a * (1 - fy);
+      sprite.light[j][i + 1]     += b * (1 - fy);
+      sprite.light[j + 1][i]     += a * fy;
+      sprite.light[j + 1][i + 1] += b * fy;
+    }
+  }
+}
+
+void drawBall(LedFrame& frame, float x, float y, float size, uint32_t color, float mix,
+              float stripe) {
   const float red = (color >> 16) * (1 - mix) + (heartColor >> 16) * mix;
   const float blue = (color & 255) * (1 - mix) + (heartColor & 255) * mix;
-  // Fractional pixel coverage lets a square move smoothly between LEDs.
+  const int left = int(floorf(x - kBallCenter)), top = int(floorf(y - kBallCenter));
+  BallSprite sprite;
+  if (stripe > 0) paintStripe(sprite, x - kBallCenter, y - kBallCenter);
+  // Fade into the original rounded shape as the balls join the ring.
   const float edge = (size + 1) * 0.5f;
-  for (int py = int(ceilf(y - edge)); py <= y + edge; ++py) {
+  const float core = fminf(edge, 1.5f);
+  for (int py = top; py <= top + kBallSize; ++py) {
     if (py < 0 || py >= kHeight) continue;
-    const float wy = fminf(1, edge - fabsf(py - y));
-    for (int px = int(ceilf(x - edge)); px <= x + edge; ++px) {
+    const float dy = fabsf(py - y);
+    const float wy = fminf(1, fmaxf(0, edge - dy));
+    const float cy = fminf(1, fmaxf(0, core - dy));
+    for (int px = left; px <= left + kBallSize; ++px) {
       if (px < 0 || px >= kWidth) continue;
-      const float weight = wy * fminf(1, edge - fabsf(px - x));
+      float weight = sprite.light[py - top][px - left];
+      if (stripe < 1) {
+        const float dx = fabsf(px - x);
+        const float wx = fminf(1, fmaxf(0, edge - dx));
+        const float cx = fminf(1, fmaxf(0, core - dx));
+        const float plain = 0.5f * (wx * cy + cx * wy);
+        weight = stripe * weight + (1 - stripe) * plain;
+      }
+      if (weight == 0) continue;
       uint32_t& pixel = frame.color[pixelIndex(px, py)];
       pixel = redBlue(fmaxf(pixel >> 16, red * weight), fmaxf(pixel & 255, blue * weight));
     }
@@ -798,14 +867,16 @@ void drawDance(LedFrame& frame, uint32_t elapsed) {
     const float phase = angle + i * orbitSpacing;
     const float x = (kWidth - 1) * 0.5f + radius * cosf(phase);
     const float y = (kHeight - 1) * 0.5f + radius * sinf(phase);
-    const float startX = ball.x + (kBallSize - 1) * 0.5f;
-    const float startY = ball.y + (kBallSize - 1) * 0.5f;
-    drawDancer(frame, startX + join * (x - startX), startY + join * (y - startY),
-               size, ball.color, spiral);
+    const float remaining = remainingStep(ball, danceStartedAt);
+    const float startX = ball.x + kBallCenter - remaining * ball.rollDx;
+    const float startY = ball.y + kBallCenter - remaining * ball.rollDy;
+    drawBall(frame, startX + join * (x - startX), startY + join * (y - startY),
+             size, ball.color, spiral, 1 - join);
   }
 }
 
 void buildFrame(LedFrame& frame, uint32_t now) {
+  rolling = false;
   for (uint32_t& c : frame.color) c = 0;
   if (mode == ScreenMode::DANCE) {
     drawDance(frame, now - danceStartedAt);
@@ -820,12 +891,12 @@ void buildFrame(LedFrame& frame, uint32_t now) {
     frame.color[pixelIndex(kWidth - 1, kHeight - 1)] = kYellow;
   } else {
     for (int i = 0; i < ballCount; ++i) {
-      const Ball& ball = balls[i];
-      for (int dy = 0; dy < kBallSize; ++dy) {
-        for (int dx = 0; dx < kBallSize; ++dx) {
-          frame.color[pixelIndex(ball.x + dx, ball.y + dy)] = ball.color;
-        }
-      }
+      Ball& ball = balls[i];
+      const float remaining = remainingStep(ball, now);
+      if (remaining > 0) rolling = true;
+      else ball.rollDurationMs = 0;
+      drawBall(frame, ball.x + kBallCenter - remaining * ball.rollDx,
+               ball.y + kBallCenter - remaining * ball.rollDy, kBallSize, ball.color, 0, 1);
     }
   }
 }
@@ -889,8 +960,9 @@ void printPerformance() {
 void printControls() {
   Serial.printf("Screen %dx%d, layout %u, test %s, balls %d.\n",
                 kWidth, kHeight, unsigned(matrixLayout), mappingTest ? "on" : "off", ballCount);
-  Serial.printf("Mode: %s. GPIO3: release to dance, hold 2 s and release to clear.\n",
-                mode == ScreenMode::BALLS ? "balls" : mode == ScreenMode::DANCE ? "dance" : "heart");
+  Serial.printf("Mode: %s. GPIO3: release to dance, hold %.1f s and release to clear.\n",
+                mode == ScreenMode::BALLS ? "balls" : mode == ScreenMode::DANCE ? "dance" : "heart",
+                kResetHoldMs / 1000.0);
   Serial.println("m: mapping test on/off; 1/2: rows straight/zigzag; 3/4: columns straight/zigzag");
   Serial.println("x/y: mirror matrix; r then d: calibrate tilt; c: clear balls; ?: status; p: timings");
   Serial.println("Test: green top left, blue top right, red bottom left, yellow bottom right.");
@@ -1052,6 +1124,7 @@ void loop() {
     if (elapsed > maxSensorUs) maxSensorUs = elapsed;
   }
   if (mode == ScreenMode::BALLS) {
+    if (rolling && now - lastFrameAt >= kRollFrameMs) displayDirty = true;
     if (ballCount && !settled && sector != kStill) {
       const uint32_t start = micros();
       if (stepPhysics(now) && !mappingTest) displayDirty = true;
