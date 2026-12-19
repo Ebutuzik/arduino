@@ -18,7 +18,7 @@
 
 constexpr uint8_t kButtonPin = 3;
 constexpr uint32_t kDebounceMs = 15;
-constexpr uint32_t kResetHoldMs = 2000;
+constexpr uint32_t kResetHoldMs = 1500;
 constexpr uint8_t kDataPin = 6;
 constexpr int kSdaPin = 4;
 constexpr int kSclPin = 5;
@@ -960,8 +960,9 @@ void printPerformance() {
 void printControls() {
   Serial.printf("Screen %dx%d, layout %u, test %s, balls %d.\n",
                 kWidth, kHeight, unsigned(matrixLayout), mappingTest ? "on" : "off", ballCount);
-  Serial.printf("Mode: %s. GPIO3: release to dance, hold 2 s and release to clear.\n",
-                mode == ScreenMode::BALLS ? "balls" : mode == ScreenMode::DANCE ? "dance" : "heart");
+  Serial.printf("Mode: %s. GPIO3: release to dance, hold %.1f s and release to clear.\n",
+                mode == ScreenMode::BALLS ? "balls" : mode == ScreenMode::DANCE ? "dance" : "heart",
+                kResetHoldMs / 1000.0);
   Serial.println("m: mapping test on/off; 1/2: rows straight/zigzag; 3/4: columns straight/zigzag");
   Serial.println("x/y: mirror matrix; r then d: calibrate tilt; c: clear balls; ?: status; p: timings");
   Serial.println("Test: green top left, blue top right, red bottom left, yellow bottom right.");
