@@ -16,6 +16,7 @@
 #include <math.h>
 #include <string.h>
 #include "BallPhysics.h"
+#include "HeartSalute.h"
 
 using discs::Ball;
 
@@ -56,7 +57,7 @@ constexpr uint8_t kDefaultLayout = kFlipX | kFlipY;
 uint8_t matrixLayout = kDefaultLayout;
 bool mappingTest = false;
 
-enum class ScreenMode { BALLS, DANCE, HEART };
+enum class ScreenMode { BALLS, DANCE, HEART, SALUTE };
 ScreenMode mode = ScreenMode::BALLS;
 constexpr uint32_t kDanceFrameMs = 20;
 constexpr uint32_t kJoinMs = 1000;
@@ -66,6 +67,9 @@ constexpr uint32_t kBloomMs = 1000;
 constexpr uint32_t kDanceMs = kJoinMs + kLapMs + kSpiralMs + kBloomMs;
 uint32_t danceStartedAt = 0;
 uint32_t heartColor = 0;
+salute::TossDetector tosses;
+salute::Firework<kWidth, kHeight> firework;
+bool heartPulsing = false;
 int orbitOrder[kMaxBalls];
 float orbitStart = 0;
 float orbitSpacing = 0;
@@ -324,6 +328,11 @@ void updateSensor(uint32_t now) {
 
   float sample[3];
   if (!readGravity(sensorAddress, sample)) {
+    if (mode == ScreenMode::HEART) {
+      tosses = {};
+      heartPulsing = false;
+      displayDirty = true;
+    }
     if (++sensorReadErrors == 3) {
       sensorAddress = 0;
       nextSensorAttempt = now;
@@ -336,6 +345,11 @@ void updateSensor(uint32_t now) {
   // Measure before filtering: averaging two different orientations can
   // briefly look like a drop in acceleration even during a normal rotation.
   const float loadSq = sample[0] * sample[0] + sample[1] * sample[1] + sample[2] * sample[2];
+  if (mode == ScreenMode::HEART && tosses.sample(now, loadSq)) {
+    heartPulsing = tosses.count < 3;
+    if (!heartPulsing) startSalute();
+    displayDirty = true;
+  }
   reducedLoad = loadSq < kLightLoadG * kLightLoadG;
   for (int i = 0; i < 3; ++i) {
     gravity[i] += (sample[i] - gravity[i]) * 0.50f;
@@ -363,6 +377,8 @@ void clearScreen() {
   field.stop();
   pendingDrops = 0;
   motion = {};
+  tosses = {};
+  heartPulsing = false;
   displayDirty = true;
 }
 
@@ -638,16 +654,17 @@ float coverage(int pixel, float start, float end) {
   return fmaxf(0, fminf(pixel + 1, end) - fmaxf(pixel, start));
 }
 
-void drawHeart(LedFrame& frame, float bloom) {
+void drawHeart(LedFrame& frame, float bloom, float squeeze) {
   // Distances from the center seam to each edge of the right half, top to bottom.
   static constexpr uint8_t outer[] = {5, 6, 7, 8, 8, 8, 8, 8, 7, 7, 6, 5, 4, 3, 2, 1};
   static constexpr uint8_t inner[] = {2, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0};
-  const float scaleX = (2 + bloom * (kWidth - 2)) / 16;
-  const float scaleY = (2 + bloom * (kHeight - 2)) / 16;
+  const float scaleX = (2 + bloom * (kWidth - 2)) / 16 * (1 - 0.54f * squeeze);
+  const float scaleY = (2 + bloom * (kHeight - 2)) / 16 * (1 - squeeze);
+  const float centerY = kHeight * (0.5f + 0.375f * squeeze);
   for (int y = 0; y < kHeight; ++y) {
     float light[kWidth / 2] = {};
     for (int row = 0; row < 16; ++row) {
-      const float top = kHeight * 0.5f + (row - 8) * scaleY;
+      const float top = centerY + (row - 8) * scaleY;
       const float height = coverage(y, top, top + scaleY);
       if (height == 0) continue;
       for (int x = 0; x < kWidth / 2; ++x) {
@@ -657,7 +674,7 @@ void drawHeart(LedFrame& frame, float bloom) {
     // Keep the 2x2 center lit through the handoff from the spiral.
     if (y == kHeight / 2 - 1 || y == kHeight / 2) light[0] = 1;
     for (int x = 0; x < kWidth / 2; ++x) {
-      const float weight = bloom >= 1 ? roundf(light[x]) : ease(light[x]);
+      const float weight = bloom >= 1 && !squeeze ? roundf(light[x]) : ease(light[x]);
       const uint32_t color = redBlue((heartColor >> 16) * weight, (heartColor & 255) * weight);
       frame.color[pixelIndex(kWidth / 2 + x, y)] = color;
       frame.color[pixelIndex(kWidth / 2 - 1 - x, y)] = color;
@@ -665,11 +682,18 @@ void drawHeart(LedFrame& frame, float bloom) {
   }
 }
 
+void startSalute() {
+  LedFrame heart;
+  drawHeart(heart, 1, 0);
+  firework.capture([&](int x, int y) { return heart.color[pixelIndex(x, y)] != 0; });
+  mode = ScreenMode::SALUTE;
+}
+
 void drawDance(LedFrame& frame, uint32_t elapsed) {
   constexpr uint32_t kSpiralStart = kJoinMs + kLapMs;
   constexpr uint32_t kBloomStart = kSpiralStart + kSpiralMs;
   if (elapsed >= kBloomStart) {
-    drawHeart(frame, ease(float(elapsed - kBloomStart) / kBloomMs));
+    drawHeart(frame, ease(float(elapsed - kBloomStart) / kBloomMs), 0);
     return;
   }
 
@@ -701,7 +725,14 @@ void buildFrame(LedFrame& frame, uint32_t now) {
   if (mode == ScreenMode::DANCE) {
     drawDance(frame, now - danceStartedAt);
   } else if (mode == ScreenMode::HEART) {
-    drawHeart(frame, 1);
+    const float t = heartPulsing ? float(now - tosses.lastToss) / salute::kPulseMs : 0;
+    const float depth = tosses.count == 1 ? 0.13f : 0.23f;
+    drawHeart(frame, 1, depth * ease(1 - fabsf(2 * t - 1)));
+  } else if (mode == ScreenMode::SALUTE) {
+    firework.draw(now - tosses.lastToss, heartColor, [&](int x, int y, uint32_t color) {
+      uint32_t& old = frame.color[pixelIndex(x, y)];
+      if ((color >> 16) + (color & 255) > (old >> 16) + (old & 255)) old = color;
+    });
   } else if (mappingTest) {
     for (int i = 0; i < 3; ++i) {
       frame.color[pixelIndex(i, 0)] = kGreen;
@@ -777,8 +808,12 @@ void printControls() {
   Serial.printf("Screen %dx%d, layout %u, test %s, balls %d.\n",
                 kWidth, kHeight, unsigned(matrixLayout), mappingTest ? "on" : "off", field.count);
   Serial.printf("Mode: %s. GPIO3: release to dance, hold %.1f s and release to clear.\n",
-                mode == ScreenMode::BALLS ? "balls" : mode == ScreenMode::DANCE ? "dance" : "heart",
+                mode == ScreenMode::BALLS ? "balls" : mode == ScreenMode::DANCE ? "dance" :
+                mode == ScreenMode::HEART ? "heart" : "salute",
                 kResetHoldMs / 1000.0);
+  if (mode == ScreenMode::HEART || mode == ScreenMode::SALUTE) {
+    Serial.printf("Down-up swings: %u/3.\n", unsigned(tosses.count));
+  }
   Serial.println("m: mapping test on/off; 1/2: rows straight/zigzag; 3/4: columns straight/zigzag");
   Serial.println("x/y: mirror matrix; r then d: calibrate tilt; c: clear balls; ?: status; p: timings");
   Serial.println("Test: green top left, blue top right, red bottom left, yellow bottom right.");
@@ -950,6 +985,19 @@ void loop() {
     if (now - danceStartedAt >= kDanceMs) {
       mode = ScreenMode::HEART;
       displayDirty = true;
+    } else if (now - lastFrameAt >= kDanceFrameMs) {
+      displayDirty = true;
+    }
+  } else if (mode == ScreenMode::HEART && heartPulsing) {
+    if (now - tosses.lastToss >= salute::kPulseMs || !tosses.count) {
+      heartPulsing = false;
+      displayDirty = true;
+    } else if (now - lastFrameAt >= kDanceFrameMs) {
+      displayDirty = true;
+    }
+  } else if (mode == ScreenMode::SALUTE) {
+    if (now - tosses.lastToss >= salute::kDurationMs) {
+      clearScreen();
     } else if (now - lastFrameAt >= kDanceFrameMs) {
       displayDirty = true;
     }
