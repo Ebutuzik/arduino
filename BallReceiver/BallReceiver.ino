@@ -40,7 +40,7 @@ constexpr int kBallSize = discs::kSize;
 constexpr float kBallCenter = (kBallSize - 1) * 0.5f;
 constexpr int kMaxBalls = BallField::capacity;
 static_assert(kMaxBalls > 0, "The screen must fit at least one ball");
-constexpr uint8_t kBrightness = 32;  // Raw PWM value, out of 255.
+constexpr uint8_t kBrightness = 8;  // Raw PWM value, out of 255.
 const uint32_t kRed = Adafruit_NeoPixel::Color(kBrightness, 0, 0);
 const uint32_t kGreen = Adafruit_NeoPixel::Color(0, kBrightness, 0);
 const uint32_t kBlue = Adafruit_NeoPixel::Color(0, 0, kBrightness);

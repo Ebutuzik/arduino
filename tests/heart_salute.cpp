@@ -67,6 +67,7 @@ void testSwings() {
 
 template<int H>
 void testSalute(uint32_t color) {
+  const unsigned brightness = (color >> 16) + (color & 255);
   salute::Firework<16, H> effect;
   auto lit = [](int x, int y) {
     constexpr int outer[] = {5,6,7,8,8,8,8,8,7,7,6,5,4,3,2,1};
@@ -83,10 +84,10 @@ void testSalute(uint32_t color) {
     effect.draw(t, color, [&](int x, int y, uint32_t rgb) {
       assert(x >= 0 && x < 16 && y >= 0 && y < H);
       const unsigned r = rgb >> 16, b = rgb & 255;
-      assert(!(rgb & 0xFF00) && r + b <= 32);
+      assert(!(rgb & 0xFF00) && r + b <= brightness);
       if (!(color & 255)) assert(!b);
       if (!(color >> 16)) assert(!r);
-      if (r + b >= 12) {
+      if (r + b >= 3 * brightness / 8) {
         redAccent |= r > b;
         blueAccent |= b > 3*r;
       }
@@ -114,6 +115,10 @@ void testSalute(uint32_t color) {
 
 int main() {
   testSwings();
+  testSalute<16>(8u << 16);
+  testSalute<16>(8);
+  testSalute<16>((2u << 16) | 6);
+  testSalute<24>((2u << 16) | 6);
   testSalute<16>(32u << 16);
   testSalute<16>(32);
   testSalute<16>((10u << 16) | 22);
