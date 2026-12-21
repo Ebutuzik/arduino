@@ -15,6 +15,9 @@
 #include <atomic>
 #include <math.h>
 #include <string.h>
+#include "BallPhysics.h"
+
+using discs::Ball;
 
 constexpr uint8_t kButtonPin = 3;
 constexpr uint32_t kDebounceMs = 15;
@@ -31,9 +34,10 @@ constexpr int kModuleRows = 2;
 constexpr int kWidth = kModuleColumns * kTileSize;
 constexpr int kHeight = kModuleRows * kTileSize;
 constexpr int kPixelCount = kWidth * kHeight;
-constexpr int kBallSize = 4;
+using BallField = discs::Field<kWidth, kHeight>;
+constexpr int kBallSize = discs::kSize;
 constexpr float kBallCenter = (kBallSize - 1) * 0.5f;
-constexpr int kMaxBalls = (kWidth / kBallSize) * (kHeight / kBallSize);
+constexpr int kMaxBalls = BallField::capacity;
 static_assert(kMaxBalls > 0, "The screen must fit at least one ball");
 constexpr uint8_t kBrightness = 32;  // Raw PWM value, out of 255.
 const uint32_t kRed = Adafruit_NeoPixel::Color(kBrightness, 0, 0);
@@ -123,7 +127,6 @@ int8_t calibrationRight = 0;
 
 constexpr uint32_t kSensorMs = 10;
 constexpr uint32_t kFastStepMs = 28;
-constexpr uint32_t kInitialFallStepMs = 36;
 constexpr uint32_t kSlowStepMs = 80;
 // Allow time to transmit a complete frame on both supported panel sizes.
 constexpr uint32_t kRollFrameMs = kPixelCount <= 256 ? 10 : 14;
@@ -141,9 +144,8 @@ uint32_t lastStepAt = 0;
 uint32_t lastFrameAt = 0;
 uint32_t stepMs = kFastStepMs;
 int sector = kStill;  // Clockwise from screen right in 22.5-degree increments.
-bool settled = true;
+float pullX = 0, pullY = 0;
 bool displayDirty = true;
-bool rolling = false;
 
 // All balls feel the same acceleration in the plane of the screen.
 struct MotionHistory {
@@ -173,24 +175,8 @@ uint32_t lastLoopUs = 0;
 uint32_t frameCount = 0;
 uint32_t statsSince = 0;
 
-struct Ball {
-  // The full bounding box, including the four dark corners, blocks other balls.
-  int x;
-  int y;
-  uint32_t color;
-  uint32_t lastFallAt;
-  bool initialFall;
-  // Only the display interpolates a step. Collisions use the new x,y immediately.
-  int8_t rollDx, rollDy;
-  uint8_t rollDurationMs;
-  uint32_t rollStartedAt;
-};
-
-Ball balls[kMaxBalls];
-int16_t occupied[kPixelCount];
-int ballCount = 0;
+BallField field;
 int pendingDrops = 0;
-uint32_t shuffleState = 1;
 
 void onReceive(const esp_now_recv_info_t*, const uint8_t* data, int length) {
   if (length != static_cast<int>(sizeof(RadioPacket))) {
@@ -243,10 +229,10 @@ void receiveDrops() {
       // Reply "full" even during the dance so the remote will not retry after reset.
       const bool canAccept = mode == ScreenMode::BALLS &&
           drop.generation == dropGeneration.load(std::memory_order_relaxed) &&
-          ballCount + pendingDrops < kMaxBalls;
+          field.count + pendingDrops < kMaxBalls;
       if (canAccept) {
         // Pending balls follow the active ones in arrival order. Only their color is set.
-        balls[ballCount + pendingDrops].color = request.profile == Profile::RED ? kRed : kBlue;
+        field.balls[field.count + pendingDrops].color = request.profile == Profile::RED ? kRed : kBlue;
         ++pendingDrops;
       }
       reply = {kMagic, request.session, request.sequence, kAck,
@@ -369,64 +355,19 @@ float tilt(int8_t axis) {
       copysignf((magnitude - kDeadZone) / (1.0f - kDeadZone), value);
 }
 
-int cellIndex(int x, int y) {
-  return y * kWidth + x;
-}
-
-bool inside(int x, int y) {
-  return x >= 0 && x + kBallSize <= kWidth && y >= 0 && y + kBallSize <= kHeight;
-}
-
-// A one-pixel step overlaps part of the moving ball's own footprint.
-int blockerAt(int x, int y, int self) {
-  for (int dy = 0; dy < kBallSize; ++dy) {
-    for (int dx = 0; dx < kBallSize; ++dx) {
-      const int owner = occupied[cellIndex(x + dx, y + dy)];
-      if (owner >= 0 && owner != self) {
-        return owner;
-      }
-    }
-  }
-  return -1;
-}
-
-bool canPlace(int x, int y, int self) {
-  return inside(x, y) && blockerAt(x, y, self) < 0;
-}
-
-void markBall(const Ball& ball, int owner) {
-  for (int dy = 0; dy < kBallSize; ++dy) {
-    for (int dx = 0; dx < kBallSize; ++dx) {
-      occupied[cellIndex(ball.x + dx, ball.y + dy)] = owner;
-    }
-  }
-}
-
-void moveBall(int ballIndex, int x, int y) {
-  Ball& ball = balls[ballIndex];
-  markBall(ball, -1);
-  ball.x = x;
-  ball.y = y;
-  markBall(ball, ballIndex);
-}
-
 void clearScreen() {
   dropGeneration.fetch_add(1, std::memory_order_relaxed);
   mode = ScreenMode::BALLS;
   mappingTest = false;
-  for (int16_t& cell : occupied) {
-    cell = -1;
-  }
-  ballCount = 0;
+  field.count = 0;
+  field.stop();
   pendingDrops = 0;
   motion = {};
-  settled = true;
-  rolling = false;
   displayDirty = true;
 }
 
 void startDance(uint32_t now) {
-  if (mode != ScreenMode::BALLS || mappingTest || !ballCount) return;
+  if (mode != ScreenMode::BALLS || mappingTest || !field.count) return;
   mode = ScreenMode::DANCE;
   danceStartedAt = now;
   pendingDrops = 0;
@@ -435,24 +376,24 @@ void startDance(uint32_t now) {
 
   // Keep the balls in their original clockwise order as they spread onto the ring.
   float angles[kMaxBalls];
-  for (int i = 0; i < ballCount; ++i) {
-    const Ball& ball = balls[i];
+  for (int i = 0; i < field.count; ++i) {
+    const Ball& ball = field.balls[i];
     heartColor |= ball.color;
-    angles[i] = atan2f(ball.y - (kHeight - kBallSize) * 0.5f,
-                       ball.x - (kWidth - kBallSize) * 0.5f);
+    angles[i] = atan2f(ball.top() - (kHeight - kBallSize) * 0.5f,
+                       ball.left() - (kWidth - kBallSize) * 0.5f);
     orbitOrder[i] = i;
   }
   if (heartColor == (kRed | kBlue)) heartColor = kPurple;
-  std::sort(orbitOrder, orbitOrder + ballCount, [&](int a, int b) {
+  std::sort(orbitOrder, orbitOrder + field.count, [&](int a, int b) {
     return angles[a] < angles[b];
   });
   // Leave one gap to make rotation visible even on a crowded single-color ring.
-  orbitSpacing = TWO_PI / (ballCount + (ballCount >= 8 ? 1 : 0));
+  orbitSpacing = TWO_PI / (field.count + (field.count >= 8 ? 1 : 0));
   orbitStart = 0;
-  for (int i = 0; i < ballCount; ++i) {
+  for (int i = 0; i < field.count; ++i) {
     orbitStart += angles[orbitOrder[i]] - i * orbitSpacing;
   }
-  orbitStart /= ballCount;
+  orbitStart /= field.count;
 }
 
 void updateButton(uint32_t now) {
@@ -477,66 +418,16 @@ void updateButton(uint32_t now) {
   }
 }
 
-int findFreeX(int y, int stride) {
-  int freeColumns[kWidth];
-  int freeCount = 0;
-  for (int x = 0; x <= kWidth - kBallSize; x += stride) {
-    if (canPlace(x, y, -1)) freeColumns[freeCount++] = x;
-  }
-  return freeCount ? freeColumns[esp_random() % freeCount] : -1;
-}
-
-int makeSpawnRoom() {
-  // Snap to a grid anchored at the bottom left only when the entrance jams.
-  // On a 16x16 screen the packed rows start at y = 0, 4, 8 and 12.
-  constexpr int gridTop = kHeight % kBallSize;
-  for (int16_t& cell : occupied) {
-    cell = -1;
-  }
-  for (int i = 0; i < ballCount; ++i) {
-    Ball& ball = balls[i];
-    ball.x -= ball.x % kBallSize;
-    ball.y += (kHeight - ball.y) % kBallSize;
-    ball.rollDurationMs = 0;
-    markBall(ball, i);
-  }
-  // Every column above the first row with a gap is solid.
-  for (int y = gridTop; y < kHeight; y += kBallSize) {
-    const int x = findFreeX(y, kBallSize);
-    if (x < 0) continue;
-    for (int row = y; row > gridTop; row -= kBallSize) {
-      const int index = occupied[cellIndex(x, row - kBallSize)];
-      moveBall(index, x, row);
-    }
-    return x;
-  }
-  return -1;
-}
-
-// Sectors 3, 4 and 5 all try straight down before any other direction.
 bool fastDownwardMotion() {
-  return sector >= 3 && sector <= 5 && stepMs < kInitialFallStepMs;
+  return sector >= 3 && sector <= 5 && stepMs < discs::kInitialFallMs;
 }
 
 void spawnBall(uint32_t now) {
-  if (pendingDrops == 0 || ballCount >= kMaxBalls) {
-    return;
-  }
-  int x = findFreeX(0, 1);
-  if (x < 0) {
-    x = makeSpawnRoom();
-  }
-  if (x >= 0) {
-    Ball& ball = balls[ballCount];
-    ball.x = x;
-    ball.y = 0;
-    ball.initialFall = fastDownwardMotion();
-    ball.lastFallAt = now;
-    ball.rollDurationMs = 0;
-    markBall(ball, ballCount);
-    ++ballCount;
+  if (!pendingDrops || field.count >= kMaxBalls) return;
+  if (!field.count || field.settled) lastStepAt = now;
+  const uint32_t color = field.balls[field.count].color;
+  if (field.spawn(color, esp_random(), fastDownwardMotion())) {
     --pendingDrops;
-    settled = false;
     displayDirty = true;
   }
 }
@@ -544,7 +435,7 @@ void spawnBall(uint32_t now) {
 void applyInertia(float& x, float& y, uint32_t now) {
   // Seed the reference from a live sample after startup, reset or reconnection.
   const bool valid = sensorAddress && !sensorReadErrors && !mappingTest;
-  if (!valid || !motion.ready || !ballCount) {
+  if (!valid || !motion.ready || !field.count) {
     motion = {x, y, valid};
     return;
   }
@@ -585,133 +476,52 @@ void applyInertia(float& x, float& y, uint32_t now) {
   }
 }
 
-// Calculate the shared direction and normal step period per sensor sample.
-// Sector 0 is right, 4 is down, 8 is left, 12 is up.
+// The continuous pull drives collisions. Keep sectors for diagnostics and
+// the initial fall speed, and use the original tilt curve as a speed limit.
 void updateMotion(uint32_t now) {
   float x = sensorAddress ? tilt(rightAxis) : 0.0f;
   float y = sensorAddress ? tilt(downAxis) : 1.0f;
   applyInertia(x, y, now);
   const float strength = fminf(1.0f, sqrtf(x * x + y * y));
-  // Hysteresis keeps a stationary panel from creeping on a table.
   int direction = kStill;
   if (strength > (sector == kStill ? 0.075f : 0.045f)) {
     direction = int(lroundf(atan2f(y, x) * (8.0f / PI)) + 16) & 15;
   }
+  // Passing through zero pull during a jolt is not a stop on a flat table.
+  const bool coasting = motion.peakDeltaSq > 0;
+  if (coasting && direction == kStill) direction = sector;
   const bool wasFastDownward = fastDownwardMotion();
-  if (direction != sector) {
-    sector = direction;
-    settled = false;
-  }
-  const float slope = 1.0f - strength;
+  const bool changed = direction != sector || fabsf(x - pullX) > 0.02f || fabsf(y - pullY) > 0.02f;
+  sector = direction;
+  const float slope = coasting ? 0.0f : 1.0f - strength;
   stepMs = kFastStepMs + uint32_t((kSlowStepMs - kFastStepMs) * slope * slope + 0.5f);
   if (wasFastDownward && !fastDownwardMotion()) {
-    // Tilting the panel away ends the initial fall, even if it later tilts back.
-    for (int i = 0; i < ballCount; ++i) balls[i].initialFall = false;
+    for (int i = 0; i < field.count; ++i) field.balls[i].initialFall = false;
   }
-}
-
-// Local PRNG for movement order only.
-uint32_t nextShuffle() {
-  shuffleState ^= shuffleState << 13;
-  shuffleState ^= shuffleState >> 17;
-  shuffleState ^= shuffleState << 5;
-  return shuffleState;
-}
-
-constexpr int8_t kDx[] = {1, 1, 0, -1, -1, -1, 0, 1};
-constexpr int8_t kDy[] = {0, 1, 1, 1, 0, -1, -1, -1};
-
-bool tryMove(int index, int dir) {
-  const int x = balls[index].x + kDx[dir];
-  const int y = balls[index].y + kDy[dir];
-  if (!canPlace(x, y, index)) {
-    return false;
-  }
-  moveBall(index, x, y);
-  return true;
-}
-
-// Look up to one ball width sideways. Only the last step can be diagonal.
-int spillDistance(int index, int forward, int side) {
-  int x = balls[index].x;
-  int y = balls[index].y;
-  for (int distance = 1; distance <= kBallSize; ++distance) {
-    x += kDx[side];
-    y += kDy[side];
-    if (canPlace(x + kDx[forward], y + kDy[forward], index)) return distance;
-    if (!canPlace(x, y, index)) break;
-  }
-  return kBallSize + 1;
-}
-
-bool moveGrain(int index) {
-  // For each quadrant: first axis, diagonal and second axis, clockwise.
-  const int a = (sector / 4) * 2;
-  const int diagonal = a + 1;
-  const int b = (a + 2) & 7;
-  switch (sector & 3) {
-    case 0: {
-      if (tryMove(index, a)) return true;
-      if (!inside(balls[index].x + kDx[a], balls[index].y + kDy[a])) return false;
-      // Prefer the nearer opening so a second sideways step keeps its direction.
-      const int opposite = (b + 4) & 7;
-      const int cw = spillDistance(index, a, b);
-      const int ccw = spillDistance(index, a, opposite);
-      if (cw > kBallSize && ccw > kBallSize) return false;
-      const bool clockwise = cw == ccw ? (nextShuffle() & 1) : cw < ccw;
-      if (clockwise) return tryMove(index, cw == 1 ? diagonal : b);
-      return tryMove(index, ccw == 1 ? (a + 7) & 7 : opposite);
+  if (sector == kStill) {
+    if (!field.settled) {
+      field.stop();
+      displayDirty = true;
     }
-    case 1:
-      return tryMove(index, a) || tryMove(index, diagonal) || tryMove(index, b);
-    case 2:
-      if (tryMove(index, diagonal)) return true;
-      return (nextShuffle() & 1) ? (tryMove(index, a) || tryMove(index, b))
-                                 : (tryMove(index, b) || tryMove(index, a));
-    default:
-      return tryMove(index, b) || tryMove(index, diagonal) || tryMove(index, a);
+  } else if (changed || !field.settled) {
+    pullX = x;
+    pullY = y;
+    if (field.settled && field.count) {
+      lastStepAt = now;
+      field.wake();
+    }
   }
 }
 
-bool stepPhysics(uint32_t now) {
-  if (sector == kStill || settled || ballCount == 0) return false;
-  const bool normalStep = now - lastStepAt >= stepMs;
-  if (normalStep) lastStepAt = now;
-
-  // Each new ball has its own clock until it first touches a ball or the floor.
-  uint16_t order[kMaxBalls];
-  int due = 0;
-  for (int i = 0; i < ballCount; ++i) {
-    Ball& ball = balls[i];
-    if (ball.initialFall) {
-      const bool fallStep = now - ball.lastFallAt >= kInitialFallStepMs;
-      if (!normalStep && !fallStep) continue;
-      ball.initialFall = canPlace(ball.x, ball.y + 1, i);
-      if (ball.initialFall) {
-        if (!fallStep) continue;
-        ball.lastFallAt = now;
-      }
-    }
-    if (normalStep || ball.initialFall) order[due++] = i;
+void stepPhysics(uint32_t now) {
+  // Bound catch-up after slow I2C reads. Keep every contact step short.
+  constexpr uint32_t maxLag = 3 * discs::kTickMs;
+  if (now - lastStepAt > maxLag) lastStepAt = now - maxLag;
+  while (!field.settled && now - lastStepAt >= discs::kTickMs) {
+    lastStepAt += discs::kTickMs;
+    field.step(pullX, pullY, stepMs);
   }
-  // Random sampling without replacement: every due grain moves at most once.
-  bool moved = false;
-  for (int remaining = due; remaining > 0; --remaining) {
-    const int pick = ((nextShuffle() >> 16) * remaining) >> 16;
-    const int index = order[pick];
-    order[pick] = order[remaining - 1];
-    Ball& ball = balls[index];
-    const int oldX = ball.x, oldY = ball.y;
-    if (!moveGrain(index)) continue;
-    moved = true;
-    ball.rollDx = ball.x - oldX;
-    ball.rollDy = ball.y - oldY;
-    ball.rollStartedAt = now;
-    ball.rollDurationMs = ball.rollDx ? stepMs : 0;
-  }
-  // A ball waiting for its own tick is still moving.
-  settled = !moved && due == ballCount;
-  return moved;
+  if (!mappingTest && (field.settled || now - lastFrameAt >= kRollFrameMs)) displayDirty = true;
 }
 
 uint16_t pixelIndex(int x, int y) {
@@ -749,13 +559,6 @@ uint32_t redBlue(float red, float blue) {
   return (uint32_t(red + 0.5f) << 16) | uint32_t(blue + 0.5f);
 }
 
-// Show the first fraction immediately, then finish before the next physics step.
-float remainingStep(const Ball& ball, uint32_t now) {
-  const uint32_t elapsed = now - ball.rollStartedAt;
-  if (elapsed >= ball.rollDurationMs) return 0;
-  return fmaxf(0, 1 - float(elapsed + kRollFrameMs) / ball.rollDurationMs);
-}
-
 // Rotate a same-color stripe in the ball's own coordinates, then distribute
 // each LED's light between neighboring pixels for fractional screen positions.
 void paintStripe(BallSprite& sprite, float left, float top) {
@@ -769,7 +572,9 @@ void paintStripe(BallSprite& sprite, float left, float top) {
       if (dx * dx + dy * dy >= kBallSize * kBallSize * 0.25f) continue;
       const float across = fabsf(dx * nx + dy * ny);
       const float band = fminf(1, fmaxf(0, 1.75f - 1.65f * across));
-      const float level = 0.25f + 0.75f * band;
+      // Corners stay off. Keep the centre brighter than the moving rim.
+      const float level = dx * dx + dy * dy < 1 ? (18 + 14 * band) / 32
+                                                : (12 + 12 * band) / 32;
       const float a = level * (1 - fx), b = level * fx;
       sprite.light[j][i]         += a * (1 - fy);
       sprite.light[j][i + 1]     += b * (1 - fy);
@@ -778,6 +583,10 @@ void paintStripe(BallSprite& sprite, float left, float top) {
     }
   }
 }
+
+// Fractional sprites can share an LED even when their discs do not overlap.
+// Keep this scratch buffer out of the loop task's stack.
+float nearest[kPixelCount];
 
 void drawBall(LedFrame& frame, float x, float y, float size, uint32_t color, float mix,
               float stripe) {
@@ -805,8 +614,21 @@ void drawBall(LedFrame& frame, float x, float y, float size, uint32_t color, flo
         weight = stripe * weight + (1 - stripe) * plain;
       }
       if (weight == 0) continue;
-      uint32_t& pixel = frame.color[pixelIndex(px, py)];
-      pixel = redBlue(fmaxf(pixel >> 16, red * weight), fmaxf(pixel & 255, blue * weight));
+      const int index = pixelIndex(px, py);
+      uint32_t& pixel = frame.color[index];
+      if (stripe == 1) {
+        const uint32_t light = redBlue(red * weight, blue * weight);
+        if (!light) continue;
+        const float distance = (px - x) * (px - x) + dy * dy;
+        if (!pixel || distance < nearest[index] ||
+            (distance == nearest[index] && ((light >> 16) | (light & 255)) >
+                                           ((pixel >> 16) | (pixel & 255)))) {
+          nearest[index] = distance;
+          pixel = light;
+        }
+      } else {
+        pixel = redBlue(fmaxf(pixel >> 16, red * weight), fmaxf(pixel & 255, blue * weight));
+      }
     }
   }
 }
@@ -862,21 +684,19 @@ void drawDance(LedFrame& frame, uint32_t elapsed) {
   const float turnMs = elapsed < kJoinMs ? 0.5f * elapsed * elapsed / kJoinMs
                                          : elapsed - 0.5f * kJoinMs;
   const float angle = orbitStart + TWO_PI * turnMs / kLapMs;
-  for (int i = 0; i < ballCount; ++i) {
-    const Ball& ball = balls[orbitOrder[i]];
+  for (int i = 0; i < field.count; ++i) {
+    const Ball& ball = field.balls[orbitOrder[i]];
     const float phase = angle + i * orbitSpacing;
     const float x = (kWidth - 1) * 0.5f + radius * cosf(phase);
     const float y = (kHeight - 1) * 0.5f + radius * sinf(phase);
-    const float remaining = remainingStep(ball, danceStartedAt);
-    const float startX = ball.x + kBallCenter - remaining * ball.rollDx;
-    const float startY = ball.y + kBallCenter - remaining * ball.rollDy;
+    const float startX = ball.left() + kBallCenter;
+    const float startY = ball.top() + kBallCenter;
     drawBall(frame, startX + join * (x - startX), startY + join * (y - startY),
              size, ball.color, spiral, 1 - join);
   }
 }
 
 void buildFrame(LedFrame& frame, uint32_t now) {
-  rolling = false;
   for (uint32_t& c : frame.color) c = 0;
   if (mode == ScreenMode::DANCE) {
     drawDance(frame, now - danceStartedAt);
@@ -890,13 +710,9 @@ void buildFrame(LedFrame& frame, uint32_t now) {
     frame.color[pixelIndex(0, kHeight - 1)] = kRed;
     frame.color[pixelIndex(kWidth - 1, kHeight - 1)] = kYellow;
   } else {
-    for (int i = 0; i < ballCount; ++i) {
-      Ball& ball = balls[i];
-      const float remaining = remainingStep(ball, now);
-      if (remaining > 0) rolling = true;
-      else ball.rollDurationMs = 0;
-      drawBall(frame, ball.x + kBallCenter - remaining * ball.rollDx,
-               ball.y + kBallCenter - remaining * ball.rollDy, kBallSize, ball.color, 0, 1);
+    for (int i = 0; i < field.count; ++i) {
+      const Ball& ball = field.balls[i];
+      drawBall(frame, ball.left() + kBallCenter, ball.top() + kBallCenter, kBallSize, ball.color, 0, 1);
     }
   }
 }
@@ -959,7 +775,7 @@ void printPerformance() {
 
 void printControls() {
   Serial.printf("Screen %dx%d, layout %u, test %s, balls %d.\n",
-                kWidth, kHeight, unsigned(matrixLayout), mappingTest ? "on" : "off", ballCount);
+                kWidth, kHeight, unsigned(matrixLayout), mappingTest ? "on" : "off", field.count);
   Serial.printf("Mode: %s. GPIO3: release to dance, hold %.1f s and release to clear.\n",
                 mode == ScreenMode::BALLS ? "balls" : mode == ScreenMode::DANCE ? "dance" : "heart",
                 kResetHoldMs / 1000.0);
@@ -1100,7 +916,6 @@ void setup() {
   Wire.begin(kSdaPin, kSclPin, 100000);
   Wire.setTimeOut(10);
   radioReady = startRadio();
-  shuffleState = esp_random() | 1u;
   Serial.println(radioReady ? "Ball receiver ready" : "ESP-NOW setup failed");
   printControls();
   statsSince = millis();
@@ -1124,18 +939,13 @@ void loop() {
     if (elapsed > maxSensorUs) maxSensorUs = elapsed;
   }
   if (mode == ScreenMode::BALLS) {
-    if (rolling && now - lastFrameAt >= kRollFrameMs) displayDirty = true;
-    if (ballCount && !settled && sector != kStill) {
+    if (field.count && !field.settled && sector != kStill && now - lastStepAt >= discs::kTickMs) {
       const uint32_t start = micros();
-      if (stepPhysics(now) && !mappingTest) displayDirty = true;
+      stepPhysics(now);
       const uint32_t elapsed = micros() - start;
       if (elapsed > maxStepUs) maxStepUs = elapsed;
     }
-    // Inserting a new grain need not wait for the next movement tick.
-    if (pendingDrops) {
-      if (!ballCount || settled) lastStepAt = now;
-      spawnBall(now);
-    }
+    if (pendingDrops) spawnBall(now);
   } else if (mode == ScreenMode::DANCE) {
     if (now - danceStartedAt >= kDanceMs) {
       mode = ScreenMode::HEART;
