@@ -65,17 +65,61 @@ void testSwings() {
   assert(noise.events == 0 && noise.detector.count == 0);
 }
 
+void testHeart() {
+  constexpr char expected[16][17] = {
+    "................",
+    "....##....##....",
+    "...####..####...",
+    "..#####..#####..",
+    ".##############.",
+    ".##############.",
+    ".##############.",
+    ".##############.",
+    "..############..",
+    "..############..",
+    "...##########...",
+    "....########....",
+    ".....######.....",
+    "......####......",
+    ".......##.......",
+    "................",
+  };
+  auto checkFrame = [&](float bloom, float squeeze) {
+    float frame[16][16] = {};
+    salute::drawHeart<16, 16>(bloom, squeeze, [&](int x, int y, float weight) {
+      assert(x >= 0 && x < 16 && y >= 0 && y < 16);
+      assert(weight >= 0 && weight <= 1);
+      frame[y][x] = weight;
+    });
+    for (int y = 0; y < 16; ++y) {
+      for (int x = 0; x < 16; ++x) {
+        const float w = frame[y][x];
+        assert(w == frame[y][15 - x]);
+        if (x == 0 || x == 15 || y == 0 || y == 15) assert(w == 0);
+        const bool center = (x == 7 || x == 8) && (y == 7 || y == 8);
+        if (center) assert(w == 1);
+        if (bloom == 0 && !center) assert(w < 0.001f);
+        if (bloom == 1 && squeeze == 0) assert(w == (expected[y][x] == '#'));
+      }
+    }
+  };
+  for (int i = 0; i <= 100; ++i) {
+    const float t = salute::smooth(i / 100.0f);
+    checkFrame(t, 0);
+    checkFrame(1, 0.13f * t);
+    checkFrame(1, 0.23f * t);
+  }
+}
+
 template<int H>
 void testSalute(uint32_t color) {
   const unsigned brightness = (color >> 16) + (color & 255);
   salute::Firework<16, H> effect;
-  auto lit = [](int x, int y) {
-    constexpr int outer[] = {5,6,7,8,8,8,8,8,7,7,6,5,4,3,2,1};
-    constexpr int inner[] = {2,1,1,0,0,0,0,0,0,0,0,0,0,0,0,0};
-    const int row = y * 16 / H;
-    const int d = x < 8 ? 7 - x : x - 8;
-    return d >= inner[row] && d < outer[row];
-  };
+  bool heart[H][16] = {};
+  salute::drawHeart<16, H>(1, 0, [&](int x, int y, float weight) {
+    heart[y][x] = weight != 0;
+  });
+  auto lit = [&](int x, int y) { return heart[y][x]; };
   effect.capture(lit);
   bool left = false, right = false, redAccent = false, blueAccent = false;
   for (uint32_t t = 0; t <= salute::kDurationMs; t += 20) {
@@ -115,6 +159,7 @@ void testSalute(uint32_t color) {
 
 int main() {
   testSwings();
+  testHeart();
   testSalute<16>(8u << 16);
   testSalute<16>(8);
   testSalute<16>((2u << 16) | 6);
