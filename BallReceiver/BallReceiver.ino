@@ -649,37 +649,10 @@ void drawBall(LedFrame& frame, float x, float y, float size, uint32_t color, flo
   }
 }
 
-// Fraction of one LED covered by a scaled strip of the heart.
-float coverage(int pixel, float start, float end) {
-  return fmaxf(0, fminf(pixel + 1, end) - fmaxf(pixel, start));
-}
-
 void drawHeart(LedFrame& frame, float bloom, float squeeze) {
-  // Distances from the center seam to each edge of the right half, top to bottom.
-  static constexpr uint8_t outer[] = {5, 6, 7, 8, 8, 8, 8, 8, 7, 7, 6, 5, 4, 3, 2, 1};
-  static constexpr uint8_t inner[] = {2, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0};
-  const float scaleX = (2 + bloom * (kWidth - 2)) / 16 * (1 - 0.54f * squeeze);
-  const float scaleY = (2 + bloom * (kHeight - 2)) / 16 * (1 - squeeze);
-  const float centerY = kHeight * (0.5f + 0.375f * squeeze);
-  for (int y = 0; y < kHeight; ++y) {
-    float light[kWidth / 2] = {};
-    for (int row = 0; row < 16; ++row) {
-      const float top = centerY + (row - 8) * scaleY;
-      const float height = coverage(y, top, top + scaleY);
-      if (height == 0) continue;
-      for (int x = 0; x < kWidth / 2; ++x) {
-        light[x] += height * coverage(x, inner[row] * scaleX, outer[row] * scaleX);
-      }
-    }
-    // Keep the 2x2 center lit through the handoff from the spiral.
-    if (y == kHeight / 2 - 1 || y == kHeight / 2) light[0] = 1;
-    for (int x = 0; x < kWidth / 2; ++x) {
-      const float weight = bloom >= 1 && !squeeze ? roundf(light[x]) : ease(light[x]);
-      const uint32_t color = redBlue((heartColor >> 16) * weight, (heartColor & 255) * weight);
-      frame.color[pixelIndex(kWidth / 2 + x, y)] = color;
-      frame.color[pixelIndex(kWidth / 2 - 1 - x, y)] = color;
-    }
-  }
+  salute::drawHeart<kWidth, kHeight>(bloom, squeeze, [&](int x, int y, float weight) {
+    frame.color[pixelIndex(x, y)] = redBlue((heartColor >> 16) * weight, (heartColor & 255) * weight);
+  });
 }
 
 void startSalute() {

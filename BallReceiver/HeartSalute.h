@@ -61,6 +61,46 @@ inline float smooth(float u) {
   return u * u * (3 - 2 * u);
 }
 
+// Fraction of one LED covered by a scaled strip of the heart.
+inline float coverage(int pixel, float start, float end) {
+  return fmaxf(0, fminf(pixel + 1, end) - fmaxf(pixel, start));
+}
+
+template<int Width, int Height, class Paint>
+void drawHeart(float bloom, float squeeze, Paint paint) {
+  // Distances from the center seam to each edge of the right half, top to bottom.
+  // Use the 14x14 silhouette on the 16x16 panel, keeping one LED dark on each side.
+  static constexpr uint8_t inset[] = {4, 5, 6, 7, 7, 7, 7, 6, 6, 5, 4, 3, 2, 1};
+  static constexpr uint8_t full[] = {5, 6, 7, 8, 8, 8, 8, 8, 7, 7, 6, 5, 4, 3, 2, 1};
+  static constexpr uint8_t inner[16] = {2, 1, 1};
+  constexpr bool useInset = Width == 16 && Height == 16;
+  constexpr const uint8_t* outer = useInset ? inset : full;
+  constexpr int side = useInset ? 14 : 16;
+  constexpr int targetWidth = useInset ? side : Width;
+  constexpr int targetHeight = useInset ? side : Height;
+  const float scaleX = (2 + bloom * (targetWidth - 2)) / side * (1 - 0.54f * squeeze);
+  const float scaleY = (2 + bloom * (targetHeight - 2)) / side * (1 - squeeze);
+  const float centerY = Height * (0.5f + 0.375f * squeeze);
+  for (int y = 0; y < Height; ++y) {
+    float light[Width / 2] = {};
+    for (int row = 0; row < side; ++row) {
+      const float top = centerY + (row - side / 2) * scaleY;
+      const float height = coverage(y, top, top + scaleY);
+      if (height == 0) continue;
+      for (int x = 0; x < Width / 2; ++x) {
+        light[x] += height * coverage(x, inner[row] * scaleX, outer[row] * scaleX);
+      }
+    }
+    // Keep the 2x2 center lit through the handoff from the spiral.
+    if (y == Height / 2 - 1 || y == Height / 2) light[0] = 1;
+    for (int x = 0; x < Width / 2; ++x) {
+      const float weight = bloom >= 1 && !squeeze ? roundf(light[x]) : smooth(light[x]);
+      paint(Width / 2 + x, y, weight);
+      paint(Width / 2 - 1 - x, y, weight);
+    }
+  }
+}
+
 // Capture the receiver's actual heart mask, including rectangular displays.
 // The same seed gives each source LED the trajectory it had in the preview.
 template<int Width, int Height>
